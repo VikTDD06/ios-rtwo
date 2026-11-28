@@ -102,6 +102,22 @@ xnu-buildtree (23 MB). Log saved locally while checking (not in git).
 Run 46157078952 (+ patch 0083, sweet_ufs_init returns ENXIO first): success,
 0083 applied, no repo patch skipped, kernel 17,188,688 bytes, no warnings.
 
+**MILESTONE: XNU RUNS ON THE EDGE 40 PRO (2026-11-28 17:27).** Kernel from
+CI 46158495808 (patches up to 0084, `xnu/out-0084`), ADT `mkadt.py --rtwo`,
+payload `shim/out/rtwo-0084.payload` (16.2 MB, no RAM disk), cmdline
+`debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress
+rd=md0 wdt=-1 wdt_test=no_user_checkin`; `fastboot stage` 0.5 s, `oem boot`.
+Photo 17:30: the sweet fbcon console shows zone_init/VM bootstrap, "VM
+subsystem is initialized", firehose/oslog, scheduler, serial KDP,
+"iBoot version: sweet-shim", SWEET PRNG/pthread/AMFI, vnguard, "starting
+device-tree platform expert", AKS, WDT, SURF, HID buttons + touch
+registered, BATTERY static fallback, and as the LAST line "SWEET FB:
+AppleCLCD 1080x2400 stride 4320 at 0xb8000000 ... presented as 1125x2436".
+Nothing after that for 3+ min (no "waiting for root device", no panic, no
+reset). Next: the same kernel with sweet-init as a mockfs RAM disk
+(`rtwo-0084-init.payload`); tools/mkinit.py now accepts the ELF object from
+`aarch64-linux-gnu-gcc -c tools/sweet-init.S` (no Apple clang needed).
+
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
 27** (sweet: 19), NS physical 30; CPUs MPIDR 0x000..0x700 (Aff1 = core, as

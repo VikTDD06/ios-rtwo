@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Wrap tools/sweet-init.S into a static, ad-hoc signed arm64 Mach-O executable.
 
-  mkinit.py OBJECT OUT [ENTITLEMENTS.plist]   (OBJECT: clang -target arm64-apple-ios16.0 -c sweet-init.S)
+  mkinit.py OBJECT OUT [ENTITLEMENTS.plist]   (OBJECT: clang -target arm64-apple-ios16.0 -c sweet-init.S,
+                                              or aarch64-linux-gnu-gcc -c sweet-init.S)
 
 No available linker produces static iOS executables on Linux, and the program
 is a single position-independent __text section, so the executable is laid
@@ -29,8 +30,33 @@ CS_PAGE_SHIFT = 12
 IDENT = b'org.sweet.init\0'
 
 
+def text_of_elf(obj):
+    """Same for an ELF64 aarch64 object (aarch64-linux-gnu-gcc -c sweet-init.S): no Apple clang needed."""
+    assert obj[:5] == b'\x7fELF\x02' and struct.unpack_from('<HH', obj, 16) == (1, 183), 'not an aarch64 ELF object'
+    shoff, = struct.unpack_from('<Q', obj, 40)
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', obj, 58)
+    shdr = lambda i: struct.unpack_from('<IIQQQQIIQQ', obj, shoff + i * shentsize)
+    names = shdr(shstrndx)
+    name = lambda off: obj[names[4] + off:].split(b'\0')[0].decode()
+    secs = {name(s[0]): (i, s) for i, s in ((i, shdr(i)) for i in range(shnum))}
+    for n, (i, s) in secs.items():
+        assert s[1] not in (4, 9), f'{n}: relocations: code must be position independent'	# SHT_RELA/REL
+        assert n in ('', '.text', '.symtab', '.strtab', '.shstrtab') or s[5] == 0 or not s[2] & 2, \
+            f'unexpected allocated section {n}'
+    ti, t = secs['.text']
+    text = obj[t[4]:t[4] + t[5]]
+    sym, strt = secs['.symtab'][1], secs['.strtab'][1]
+    for off in range(sym[4], sym[4] + sym[5], 24):
+        stname, info, _, shndx, value, _ = struct.unpack_from('<IBBHQQ', obj, off)
+        if obj[strt[4] + stname:].split(b'\0')[0] == b'_start' and info >> 4 == 1 and shndx == ti:	# STB_GLOBAL
+            return bytes(text), value
+    raise SystemExit('no global _start')
+
+
 def text_of(obj):
     """Return (__text bytes, _start offset); refuse anything that needs linking."""
+    if obj[:4] == b'\x7fELF':
+        return text_of_elf(obj)
     magic, cpu, _, ftype, ncmds, _, _, _ = struct.unpack_from('<8I', obj, 0)
     assert magic == MH_MAGIC_64 and cpu == CPU_TYPE_ARM64 and ftype == 1, 'not an arm64 object'
     text, symtab, off = None, None, 32
