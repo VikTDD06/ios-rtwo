@@ -29,7 +29,9 @@ SOC_BASE = 0x01000000
 
 GICD, GICD_SIZE = 0x17a00000, 0x10000
 GICR, GICR_SIZE = 0x17a60000, 0x100000
-FB, FB_SIZE = 0x9c000000, 0x1700000
+# Edge 40 Pro cont_splash_region (sweet: 0x9c000000, 0x1700000). The kernel's
+# early console hardcodes it too (patch 0084), so QEMU uses it as well.
+FB, FB_SIZE = 0xb8000000, 0x2b00000
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
@@ -49,7 +51,6 @@ RTWO = dict(
     phys_base=0x8c0000000, mem_size=0x240000000,
     gicd=0x17100000, gicd_size=0x10000, gicr=0x17180000, gicr_size=0x200000,
     vtimer_intid=27,			# arch timer PPI 11 (sweet: PPI 3)
-    fb=0xb8000000, fb_size=0x2b00000,	# cont_splash_region, same 1080x2400 panel geometry
     # cpu@0..700: 3x Cortex-A510, 2x A715, 2x A710, 1x X3 (descriptive only)
     cpu_compat=['arm,cortex-a510'] * 3 + ['arm,cortex-a715'] * 2 + ['arm,cortex-a710'] * 2 + ['arm,cortex-x3'],
     cpu_hz=[2016000000] * 3 + [2803200000] * 4 + [3187200000],
@@ -101,10 +102,9 @@ def build(seed=None, qemu=False, highmem=False, rtwo=False):
     mem_size -= PANIC_LOG_SIZE
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
     gicd_size, gicr_size, vtimer_intid = GICD_SIZE, GICR_SIZE, QEMU_VTIMER_INTID if qemu else VTIMER_INTID
-    fb, fb_size = FB, FB_SIZE
     if rtwo:
         gicd, gicd_size, gicr, gicr_size = RTWO['gicd'], RTWO['gicd_size'], RTWO['gicr'], RTWO['gicr_size']
-        vtimer_intid, fb, fb_size = RTWO['vtimer_intid'], RTWO['fb'], RTWO['fb_size']
+        vtimer_intid = RTWO['vtimer_intid']
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -215,7 +215,7 @@ def build(seed=None, qemu=False, highmem=False, rtwo=False):
 
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(fb, fb_size)),
+        ('reg', u64(FB, FB_SIZE)),
         ('width', u32(FB_W)),
         ('height', u32(FB_H)),
         ('stride', u32(FB_STRIDE)),
