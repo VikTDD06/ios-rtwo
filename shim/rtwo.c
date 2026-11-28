@@ -11,6 +11,7 @@
 #include "console.h"
 #include "fdt.h"
 #include "usb.h"
+#include "loader.h"
 
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* kalama.dtsi msm-imem@146aa000, restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U	/* newer ABLs may read PMIC SDAM instead and boot Android */
@@ -195,8 +196,14 @@ void shim_main(uint64_t dtb)
 
 	stage = "usb";
 	if (usb_powered()) {
-		if (usb_fastboot(dtb))
+		uint64_t addr, len;
+		int r = usb_fastboot(dtb, &addr, &len);
+		if (r == USB_REBOOT)
 			reboot_bootloader();
+		if (r == USB_BOOT) {
+			stage = "xnu loader";
+			con_str("LOADER", loader_boot_payload(addr, len));	/* returns only on error */
+		}
 	} else {
 		con_str("USB", "off: no fastboot");
 	}

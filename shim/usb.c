@@ -467,7 +467,7 @@ static int transfer(int in, uint64_t addr, uint32_t len)
 	return 1;
 }
 
-/* One fastboot command. Returns 1 to leave the loop and reboot. */
+/* One fastboot command. Returns USB_REBOOT / USB_BOOT to leave the loop. */
 static int fastboot_cmd(const char *c)
 {
 	const char *arg;
@@ -507,14 +507,29 @@ static int fastboot_cmd(const char *c)
 		reply("OKAY", "");
 	} else if (eq(c, "reboot") || eq(c, "reboot-bootloader")) {
 		reply("OKAY", "");	/* this ABL ignores the bootloader reason: Android boots */
-		return 1;
+		return USB_REBOOT;
+	} else if (eq(c, "oem boot")) {
+		if (u.staged != DL_BASE || !u.staged_len) {
+			reply("FAIL", "stage a payload first");
+			return 0;
+		}
+		reply("OKAY", "");
+		return USB_BOOT;
 	} else {
 		reply("FAIL", "unknown command");
 	}
 	return 0;
 }
 
-int usb_fastboot(uint64_t dtb)
+/* Soft-disconnect and halt, so the controller is idle when XNU takes over. */
+static void usb_stop(void)
+{
+	wr(DCTL, rd(DCTL) & ~DCTL_RUN_STOP);
+	for (int i = 0; i < 500 && !(rd(DSTS) & DSTS_DEVCTRLHLT); i++)
+		udelay(1000);
+}
+
+int usb_fastboot(uint64_t dtb, uint64_t *addr, uint64_t *len)
 {
 	int i;
 
@@ -585,8 +600,14 @@ int usb_fastboot(uint64_t dtb)
 				cmd[k] = (char)cmd_buf[k];
 			cmd[n] = 0;
 			con_str("CMD", cmd);
-			if (fastboot_cmd(cmd))
-				return 1;
+			int r = fastboot_cmd(cmd);
+			if (r == USB_BOOT) {
+				*addr = u.staged;
+				*len = u.staged_len;
+				usb_stop();
+			}
+			if (r)
+				return r;
 		}
 		con_str("USB", "reset");
 	}

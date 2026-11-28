@@ -2,14 +2,14 @@
  * Milestone 4: act as iBoot for xnu.
  *
  * mkpayload.py already resolved the kernel's chained fixups and built the
- * ADT, so this only has to: find the payload in the ABL ramdisk, copy the
- * segments to phys_base + (vmaddr - virt_base), place the ADT and
- * boot_args behind the kernel, and jump to the entry point with the MMU
- * and caches off, x0 = boot_args (physical).
+ * ADT, so this only has to: take the payload the PC staged over USB
+ * (rtwo: `fastboot stage` + `fastboot oem boot`), copy the segments to
+ * phys_base + (vmaddr - virt_base), place the ADT and boot_args behind the
+ * kernel, and jump to the entry point with the MMU and caches off,
+ * x0 = boot_args (physical).
  */
 #include <stdint.h>
 #include "console.h"
-#include "fdt.h"
 #include "loader.h"
 
 #define BOOT_LINE_LENGTH	608
@@ -76,34 +76,39 @@ static int magic_ok(const char *m)
 
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
-const char *loader_boot(uintptr_t dtb)
+const char *loader_boot_payload(uintptr_t payload, uint64_t len)
 {
-	uint64_t rd_start, rd_end;
+	const struct payload *p = (const struct payload *)payload;
 
-	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
-	    !fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end))
-		return "no initrd in /chosen";
-	con_hex2("INITRD", "lo=", rd_start, "hi=", rd_end);
-
-	const struct payload *p = (const struct payload *)rd_start;
-	if (!magic_ok(p->magic))
+	con_hex2("PAYLOAD", "at=", payload, "len=", len);
+	/* It came over USB: check every offset before trusting it. */
+	if (len < sizeof(*p) || !magic_ok(p->magic))
 		return "no SWEETXNU payload";
-	if (p->version != 1 || (p->adt_off & 7) || (rd_start & 7))
+	if (p->version != 1 || (p->adt_off & 7) || (payload & 7) ||
+	    p->nsegs > 64 || sizeof(*p) + p->nsegs * sizeof(p->segs[0]) > len ||
+	    p->adt_off > len || p->adt_size > len - p->adt_off)
 		return "bad payload header";
+	for (uint32_t i = 0; i < p->nsegs; i++)
+		if (p->segs[i].file_off > len || p->segs[i].file_size > len - p->segs[i].file_off ||
+		    p->segs[i].file_size > p->segs[i].vmsize)
+			return "bad payload segment";
 
 	uint64_t pa_of_va_base = p->phys_base - p->virt_base;	/* pa = va + this */
-	con_hex2("PHYS", "base=", p->phys_base, "size=", p->mem_size);
+	con_hex2("PHYS", "base=", p->phys_base >> 12, "size=", p->mem_size >> 12);	/* 4K units: 32-bit field */
 	con_hex("VIRT", p->virt_base);
 	con_hex("ENTRY", p->entry_va);
 
-	/* The payload must not overlap where the kernel goes. */
-	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
-		return "ramdisk overlaps kernel memory";
+	/* What this writes: kernel (+ any ramdisk segment), then ADT and boot_args. */
+	uint64_t dst_end = p->kernel_end + pa_of_va_base + p->adt_size + 2 * PAGE_16K;
+	if (payload < dst_end && payload + len > p->phys_base)
+		return "payload overlaps kernel memory";
+	if (dst_end > p->phys_base + p->mem_size)
+		return "kernel does not fit its RAM";
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
-		copy64(dst, rd_start + s->file_off, s->file_size);
+		copy64(dst, payload + s->file_off, s->file_size);
 		if (s->vmsize > s->file_size)
 			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));
 	}
@@ -111,7 +116,7 @@ const char *loader_boot(uintptr_t dtb)
 
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
-	copy64(adt_pa, rd_start + p->adt_off, p->adt_size);
+	copy64(adt_pa, payload + p->adt_off, p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top = ba_pa + PAGE_16K;
 
