@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..f91381a 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -592,6 +592,18 @@ sweet_ufs_init(void)
+ 	char want[64] = "userdata";
+ 	int error;
+ 
++	/*
++	 * rtwo: iOS runs from RAM (rd=md0). The SM8550 UFS host sits at the same
++	 * address as on sweet and holds Android's userdata, and the board drivers
++	 * started below are for SM7150 addresses. Never run any of it. Volatile
++	 * so the compiler keeps the rest of the function without warnings.
++	 */
++	static volatile int rtwo_no_storage = 1;
++
++	if (rtwo_no_storage) {
++		printf("RTWO: UFS root and sweet board drivers disabled\n");
++		return ENXIO;
++	}
+ 	if (SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
+ 	    size < 2 * sizeof(uintptr_t)) {

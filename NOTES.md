@@ -88,6 +88,26 @@ after ~300 s (= IDLE_SECONDS) and the device then vanished until the idle
 reboot; not reproduced. Fixed since: the idle timer now restarts on every
 finished transfer (it only restarted per command), so long uploads cannot
 trip it. Phase 2 done except: serial string bug, `oem log` (phase 3).
+
+**CI (2026-11-28):** fork https://github.com/VikTDD06/ios-rtwo, branch `rtwo`.
+`runs-on: macos-14` is rejected now (image retired); moved to macos-15 with
+the oldest Xcode 16.x, plus patch 0082 (IORPC.kernelContent backport from
+xnu-10063, needed by Xcode 16's iig). dxb skips patches that fail
+`git apply --check` with only a warning: grep the log for "Skipping patch".
+Baseline run (SWEET config, sweet's patches + 0082): 46155366893. **SUCCESS** in ~10 min (14:34-14:44 UTC):
+Xcode 16.0 (16A242d); all 82 repo patches applied (only dxb's own
+monterey/sonoma/TrustCache patches skipped, as upstream); 0 compile errors;
+`kernel.development.sweet` 17,188,640 bytes; artifacts xnu-kernel (60 MB),
+xnu-buildtree (23 MB). Log saved locally while checking (not in git).
+
+**Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
+0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
+27** (sweet: 19), NS physical 30; CPUs MPIDR 0x000..0x700 (Aff1 = core, as
+on sweet); panel 1080x2400 stride 4320 like sweet, framebuffer 0xB8000000
+(sweet 0x9C000000). **SM8550 UFS is also at 0x1d84000**: sweet's UFS driver
+would hit the real userdata, so 0028/0030/0034/0047/0069 must be dropped
+(and dependents fixed), not just left unused. Hardcoded sweet addresses in
+0010, 0012 (framebuffer), 0060/0062/0063 (keys/touch, phase 6), 0072+ (USB).
 - `shim/rtwo.c` (new main): fills the FDT splash region (fallback
   0xb8000000/0x2b00000), prints EL/MIDR/MPIDR/MMFR0, scans SDE pipes with
   ios-flame's SM8150 offsets (unverified on SM8550), counts to 60 s, then
