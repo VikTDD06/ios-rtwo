@@ -2,7 +2,8 @@
 """Build the minimal Apple Device Tree that the SWEET xnu needs to boot.
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
-address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+address comes from the sweet live FDT (--rtwo: the Edge 40 Pro's). Usage:
+  mkadt.py OUT.adt [--dump] [--qemu] [--highmem] [--rtwo]
 """
 import hashlib, os, struct, sys
 
@@ -39,6 +40,21 @@ VTIMER_INTID = 19
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27
 
+# --rtwo: Motorola Edge 40 Pro (SM8550), values from its live FDT (NOTES.md,
+# 2026-11-28). RAM: the banks 0x8_c0000000+3G and 0x9_80000000+6G are one
+# 9 GiB run with no reserved-memory; the shim puts kernel + ADT at its start
+# and the iOS RAM disk 64 MiB in (shim/usb.c DL_BASE). No /sweet-ufs node:
+# the UFS host there holds Android's userdata (see AGENTS.md, patch 0083).
+RTWO = dict(
+    phys_base=0x8c0000000, mem_size=0x240000000,
+    gicd=0x17100000, gicd_size=0x10000, gicr=0x17180000, gicr_size=0x200000,
+    vtimer_intid=27,			# arch timer PPI 11 (sweet: PPI 3)
+    fb=0xb8000000, fb_size=0x2b00000,	# cont_splash_region, same 1080x2400 panel geometry
+    # cpu@0..700: 3x Cortex-A510, 2x A715, 2x A710, 1x X3 (descriptive only)
+    cpu_compat=['arm,cortex-a510'] * 3 + ['arm,cortex-a715'] * 2 + ['arm,cortex-a710'] * 2 + ['arm,cortex-x3'],
+    cpu_hz=[2016000000] * 3 + [2803200000] * 4 + [3187200000],
+)
+
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
@@ -74,13 +90,21 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False):
-    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
+def build(seed=None, qemu=False, highmem=False, rtwo=False):
+    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
+    rtwo=True: the Motorola Edge 40 Pro's addresses (RTWO), no UFS node."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
+    if rtwo:
+        phys_base, mem_size = RTWO['phys_base'], RTWO['mem_size']
     # Carve the panic log off the top so the kernel never allocates over it.
     panic_base = phys_base + mem_size - PANIC_LOG_SIZE
     mem_size -= PANIC_LOG_SIZE
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
+    gicd_size, gicr_size, vtimer_intid = GICD_SIZE, GICR_SIZE, QEMU_VTIMER_INTID if qemu else VTIMER_INTID
+    fb, fb_size = FB, FB_SIZE
+    if rtwo:
+        gicd, gicd_size, gicr, gicr_size = RTWO['gicd'], RTWO['gicd_size'], RTWO['gicr'], RTWO['gicr_size']
+        vtimer_intid, fb, fb_size = RTWO['vtimer_intid'], RTWO['fb'], RTWO['fb_size']
     seed = seed if seed is not None else os.urandom(64)
     phandle = iter(range(1, 1000))
     ph = lambda: ('AAPL,phandle', u32(next(phandle)))
@@ -138,7 +162,7 @@ def build(seed=None, qemu=False, highmem=False):
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('qcom,kryo470') + cstr('ARM,v8')),
+            ('compatible', cstr(RTWO['cpu_compat'][core] if rtwo else 'qcom,kryo470') + cstr('ARM,v8')),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology
@@ -149,7 +173,7 @@ def build(seed=None, qemu=False, highmem=False):
             ('l3-cache-id', u32(0)),     # shared L3
             ('state', cstr('running' if core == 0 else 'stopped')),
             ('timebase-frequency', u32(timebase)),
-            ('clock-frequency', u32(2304000000 if core >= 6 else 1804800000)),
+            ('clock-frequency', u32(RTWO['cpu_hz'][core] if rtwo else 2304000000 if core >= 6 else 1804800000)),
             ('bus-frequency', u32(100000000)),
             ('memory-frequency', u32(1866000000)),
             ('peripheral-frequency', u32(timebase)),
@@ -162,8 +186,8 @@ def build(seed=None, qemu=False, highmem=False):
         ph(),
         ('compatible', cstr('arm,gic-v3')),
         ('interrupt-controller', b''),
-        ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
-        ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
+        ('virtual-timer-intid', u32(vtimer_intid)),
+        ('reg', u64(gicd - SOC_BASE, gicd_size, gicr - SOC_BASE, gicr_size)),
     ])
     arm_io = node('arm-io', [
         ph(),
@@ -191,7 +215,7 @@ def build(seed=None, qemu=False, highmem=False):
 
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
+        ('reg', u64(fb, fb_size)),
         ('width', u32(FB_W)),
         ('height', u32(FB_H)),
         ('stride', u32(FB_STRIDE)),
@@ -229,20 +253,23 @@ def build(seed=None, qemu=False, highmem=False):
     # Identity of the iPhone X whose userland runs here: compatible[0] is
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    board = cstr('motorola,rtwo') + cstr('qcom,sm8550') if rtwo else cstr('qcom,sm7150')
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + board + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu or rtwo else [ufs]))
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, rtwo='--rtwo' in sys.argv)
+    if '--rtwo' in sys.argv:	# the one property that must never reach an rtwo kernel
+        assert all(dict((k, v) for k, f, v in c.props).get('name') != b'sweet-ufs\0' for c in root.children)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

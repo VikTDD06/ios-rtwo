@@ -99,6 +99,8 @@ Xcode 16.0 (16A242d); all 82 repo patches applied (only dxb's own
 monterey/sonoma/TrustCache patches skipped, as upstream); 0 compile errors;
 `kernel.development.sweet` 17,188,640 bytes; artifacts xnu-kernel (60 MB),
 xnu-buildtree (23 MB). Log saved locally while checking (not in git).
+Run 46157078952 (+ patch 0083, sweet_ufs_init returns ENXIO first): success,
+0083 applied, no repo patch skipped, kernel 17,188,688 bytes, no warnings.
 
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
