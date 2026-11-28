@@ -1,3 +1,114 @@
+# iOS 16 on rtwo (Motorola Edge 40 Pro, SM8550) - working notes
+
+## rtwo handoff (2026-11-27, latest)
+
+Plan: iOS in RAM only (see AGENTS.md). Phases: 0 setup, 1 own code runs,
+2 USB fastboot in the shim, 3 XNU hardware description + RAM log, 4 iOS root
+in RAM (`rd=md0`), 5 lock screen, 6 buttons/touch, 7 all cores.
+
+**Phase 1 PASSED (2026-11-27):** `fastboot boot shim/out/shim-boot.img`
+(v4, 84 KB) accepted by ABL `MBM-3.0-rtwo-30659f3f95c-260104-TTR3`; user saw
+the dark-green screen with text, so writes to the splash buffer show up
+directly (ABL keeps the command-mode panel refreshed, as on ios-flame).
+Android came back 113 s after boot with `ro.boot.bootreason=reboot`: our
+PSCI reset at ~61 s, no watchdog. ABL ignores the IMEM "bootloader" reason
+(boots Android). Phone: `rtwo_ge`, Android 15 `V1TRS35H.60-33-10`, slot a,
+`flashing_unlocked`, MemTotal 11.0 GiB, **max-download-size 768 MiB**
+(so the ~2.5 GB iOS root cannot go through ABL: phase 2 USB in the shim is
+required). EL/MMFR0/PIPE values not yet read off the screen.
+Boot 2b photo (2026-11-28 00:04): **EL1**; boot CPU MIDR 0x411FD461
+(Cortex-A510 r1p1), MPIDR 0x81000000 (MT layout: core in Aff1); MMFR0
+TGran16=1 (**16K pages OK**), PARange=2 (40-bit); DTB at 0xB7258000; splash
+from FDT 0xB8000000 size 0x2B00000; **SDE VIG0 at 0xAE05000** (ios-flame
+offsets valid), size 0x09600438 (1080x2400), addr 0xB8000000, stride 0x10E0,
+fmt 0x000237FF. No watchdog in 300 s.
+USB (GCC, read-only): USB30_PRIM GDSC 0xF822F800 (on), master/cfg-noc/aggre/
+sleep/utmi CBCR all 0x00000001 (on). **Boot 2a read DWC3 (0xA600000+0xC1xx)
+and the SoC reset (`ro.boot.bootreason=hardware_reset`)**, although GCC says
+powered and clocked. Suspects: core held in reset by GCC_USB30_PRIM_BCR
+(0x139000) or the NoC path vote dropped by ABL. UniXNU QcomDwc3.cpp (same SoC,
+cold init: RPMh rails + SN2 NoC vote, GDSC, BCR pulse, RCG, branches, eUSB2
+PHY, SPMI repeater) is the reference. Boot 2c photo: GCC_USB30_PRIM_BCR=0, QUSB2PHY_PRIM_BCR=0,
+USB3_PHY_PRIM_BCR=0, USB3_DP_PHY_PRIM_BCR=0 (**nothing held in reset**);
+master RCG cmd=0 cfg=0x105 (GPLL0 /3 = 200 MHz, as Linux/UniXNU set it). So
+the core is out of reset, powered and clocked, yet a DWC3 read resets the
+SoC. Next: pass/fail experiments (shim reboots itself; bootreason `reboot` =
+survived, `hardware_reset` = crashed), built with `EXTRA_CFLAGS=-DEXP=n`.
+Experiments 2026-11-28 (each RUN_SECONDS=20, script reboots via adb):
+EXP 2 (QSCRATCH 0xa6f8808/0xa6f8810 read) reboot; EXP 1 (GSNPSID only)
+reboot; EXP 3 (core BCR pulse + GSNPSID) reboot; **EXP 4 (boot 2a's full
+DWC3 dump) reboot**. So DWC3 reads are safe and boot 2a's hardware_reset had
+another cause (unknown; possibly a long power-key press). Photo of EXP 4
+values requested (300 s build `out/shim-exp4-photo.img`).
+EXP 4 photos (two boots): GSNPSID 0x33313130 (**DWC_usb31**); GCTL
+0x00102001 (PRTCAPDIR=device); GSTS 0x7EB00000; GUSB2PHYCFG 0x00102400
+(SUSPHY=0, USBTRDTIM=9); DCFG 0x004808BC / 0x004808CC (DEVSPD=4
+**SuperSpeed**, device address 23 / 25 = ABL's last enumeration); **DCTL
+0x10F00000 (RUN_STOP=0: ABL soft-disconnected)**; DSTS 0x00D2ABEC /
+0x00D2355C (CONNECTSPD=SS, DEVCTRLHLT=1, SOF number still counting -> PHY
+clocks alive); DALEPENA 0xF (ep0 + one bulk pair left enabled); event buffer
+0xC4314000 / 0xC431F000 (moves per boot), GEVNTSIZ 0x80001000 (masked,
+4 KiB), count 0. => The shim can reuse ABL's powered controller and PHYs:
+own event buffer, endpoint setup, RUN_STOP=1.
+**Phase 2 USB fastboot, first boot (2026-11-28 00:3x):** `shim/usb.c`
+(DWC3 device mode, HS, fastboot getvar/download/upload/oem fdt). Shim image
+loads at **0xA8000000**. After soft reset + RUN_STOP: DSTS 0x00920001
+(running, COREIDLE, USBLNKST=4 Disconnected); the PC saw no USB device.
+Fix built: QSCRATCH VBUS override (HS_PHY_CTRL |= UTMI_OTG_VBUS_VALID |
+SW_SESSVLD_SEL, SS_PHY_CTRL |= LANE0_PWR_PRESENT), as sweet 0074. Next
+suspect if still no connect: eUSB2 repeater (UniXNU QcomDwc3 repeater()).
+**VBUS override worked (2026-11-28 00:46):** QSCRATCH hs 0 -> 0x10100000, ss 0
+-> 0x01000000; connect at HS (spd 0), "configured"; Windows enumerated
+`USB\VID_22B8&PID_2E81\rtwo-shim` ("rtwo iOS loader"), WinUSB via Moto
+oem149.inf, Android interface GUID enabled. But `fastboot devices` lists
+`????????????` (serial read after configuration fails) and `fastboot
+getvar` never opens it; no CMD reached the shim and no reset was logged.
+Next: log SETUP requests/stalls after configuration + suspend/wakeup events.
+**PHASE 2 CORE WORKS (2026-11-28 01:02):** `fastboot getvar product` ->
+`rtwo-shim`, `getvar version` 0.4; `fastboot oem fdt` + `get_staged` ->
+`dumps/rtwo-live.dtb` (914,632 bytes; `dtc -f` needed: /chosen has
+`mmi,bl_sigs:*` property names with bad characters; dumps/ is gitignored);
+256 KiB `stage` + `get_staged` round trip identical (sha256). Known bug: the
+serial string read after configuration fails (WinUSB GET_DESCRIPTOR string 3,
+wLength 64, repeated), so `fastboot devices` shows `????????????` and
+`-s rtwo-shim` never matches; plain `fastboot` (one device) works. The shim
+reboots itself after 300 s without a command (IDLE_SECONDS), so the PC can
+redeploy via adb without key presses.
+Live /memory banks: 0x80000000+14M, 0x811d0000+1390M, 0xe1bb0000+484M,
+0x8_80000000+925M, **0x8_c0000000+3G, 0x9_80000000+6G (contiguous: 9 GiB,
+no reserved-memory above 4 GiB)**, 0x8_b9f00000+30M. All reserved-memory
+regs are below 4 GiB. Next: download area at 0x9_80000000 (USB DMA above
+4 GiB untested).
+**Big RAM transfers work (2026-11-28 16:1x):** download area moved to
+0x9_80000000, max-download-size 0xf0000000. Round trips (stage + get_staged,
+sha/cmp identical): 8, 24, 32x3, 128, 256 and 512 MiB, i.e. USB DMA above
+4 GiB works both ways. 512 MiB: down ~21 s (~25 MB/s incl. client start),
+up ~40 s (~13 MB/s). One earlier 512 MiB upload failed with Windows error 31
+after ~300 s (= IDLE_SECONDS) and the device then vanished until the idle
+reboot; not reproduced. Fixed since: the idle timer now restarts on every
+finished transfer (it only restarted per command), so long uploads cannot
+trip it. Phase 2 done except: serial string bug, `oem log` (phase 3).
+- `shim/rtwo.c` (new main): fills the FDT splash region (fallback
+  0xb8000000/0x2b00000), prints EL/MIDR/MPIDR/MMFR0, scans SDE pipes with
+  ios-flame's SM8150 offsets (unverified on SM8550), counts to 60 s, then
+  resets with IMEM restart reason "bootloader" (0x146aa65c).
+- `shim/build.sh`: boot.img **v4**, objects start/rtwo/console/fdt only.
+- Removed: `shim/shim.c` (sweet probe), `shim/ufs.c`/`ufs.h` (storage).
+
+**Next:** build in WSL2 (`aarch64-linux-gnu-gcc`, `mkbootimg`, `cpio`),
+`fastboot getvar all` (read-only), then `fastboot boot shim/out/shim-boot.img`.
+Expected: dark-green screen with text; reset after ~60 s (to fastboot, or to
+Android if this ABL ignores the IMEM reason). Frozen Moto logo + reset after
+~60 s = code ran, panel needs MDP refresh. Early reset = watchdog.
+
+**Hardware facts so far (from LineageOS sm8550-devicetrees / UniXNU, not yet
+seen on the phone):** boot header v4 + vendor_boot, A/B; panel DSC command
+mode NT37701A/NT37705 1080x2400; touch Goodix GT9916P over SPI (QUP SE4,
+pm_humu_l9/l10); Moto ramoops 0xae000000 size 0x60000; IMEM restart_reason
+0x146aa65c; splash 0xb8000000 (sheng).
+
+---
+
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## Agent handoff / active work (2026-10-15, latest)

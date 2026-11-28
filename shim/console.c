@@ -12,18 +12,33 @@
 #define LABEL_COLS	8
 
 volatile uint32_t *con_fb = (volatile uint32_t *)FB_BASE;
+static uint32_t con_stride = FB_STRIDE / 4;	/* in pixels */
 static uint32_t con_bg;
 static int row;
+
+void con_init(uintptr_t base, uint32_t stride_bytes)
+{
+	con_fb = (volatile uint32_t *)base;
+	con_stride = stride_bytes / 4;
+}
 
 void con_clear(uint32_t bg)
 {
 	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+		volatile uint32_t *line = con_fb + y * con_stride;
 		for (int x = 0; x < FB_W; x++)
 			line[x] = bg;
 	}
 	con_bg = bg;
 	row = 0;
+}
+
+/* Past the last line, start again at the top (a long USB session logs a lot). */
+static void newline(void)
+{
+	row++;
+	if (MARGIN + (row + 1) * CH_H > FB_H)
+		con_clear(con_bg);
 }
 
 static void put_char(int col, char ch, uint32_t fg)
@@ -38,7 +53,7 @@ static void put_char(int col, char ch, uint32_t fg)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
 			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
+				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * con_stride
 						       + x0 + gx * SCALE;
 				for (int sx = 0; sx < SCALE; sx++)
 					p[sx] = c;
@@ -63,14 +78,14 @@ static void fmt_hex(char *buf, uint64_t v, int digits)
 
 void con_skip(void)
 {
-	row++;
+	newline();
 }
 
 void con_str(const char *label, const char *s)
 {
 	put_str(0, label, YELLOW);
 	put_str(LABEL_COLS, s, WHITE);
-	row++;
+	newline();
 }
 
 void con_hex(const char *label, uint64_t v)
@@ -93,5 +108,5 @@ void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint
 		fmt_hex(buf, vb, 8);
 		put_str(col, buf, WHITE);
 	}
-	row++;
+	newline();
 }

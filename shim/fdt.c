@@ -82,3 +82,64 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out)
 		}
 	}
 }
+
+static int contains(const char *s, const char *part)
+{
+	for (; *s; s++) {
+		const char *a = s, *b = part;
+		while (*b && *a == *b)
+			a++, b++;
+		if (!*b)
+			return 1;
+	}
+	return 0;
+}
+
+int fdt_reserved_reg(uintptr_t fdt, const char *part, uint64_t *base, uint64_t *size)
+{
+	if (!fdt || be32(fdt) != FDT_MAGIC)
+		return 0;
+	uintptr_t p = fdt + be32(fdt + 8);		/* off_dt_struct */
+	uintptr_t strings = fdt + be32(fdt + 12);	/* off_dt_strings */
+	int depth = 0, rm_depth = 0, match_depth = 0;
+
+	for (;;) {
+		uint32_t tok = be32(p);
+		p += 4;
+		switch (tok) {
+		case FDT_BEGIN_NODE: {
+			const char *name = (const char *)p;
+			depth++;
+			if (depth == 2 && streq(name, "reserved-memory"))
+				rm_depth = depth;
+			else if (rm_depth && depth == rm_depth + 1 && contains(name, part))
+				match_depth = depth;
+			p = align4(skip_str(p));
+			break;
+		}
+		case FDT_END_NODE:
+			if (depth == rm_depth)
+				return 0;	/* left /reserved-memory without a match */
+			if (depth == match_depth)
+				match_depth = 0;	/* matched node had no reg: keep looking */
+			depth--;
+			break;
+		case FDT_PROP: {
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (match_depth && depth == match_depth && len == 16 &&
+			    streq((const char *)(strings + nameoff), "reg")) {
+				*base = (uint64_t)be32(val) << 32 | be32(val + 4);
+				*size = (uint64_t)be32(val + 8) << 32 | be32(val + 12);
+				return 1;
+			}
+			p = align4(val + len);
+			break;
+		}
+		case FDT_NOP:
+			break;
+		default:	/* FDT_END or garbage */
+			return 0;
+		}
+	}
+}
