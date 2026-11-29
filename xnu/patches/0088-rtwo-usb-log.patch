@@ -1,0 +1,578 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..5d42ce0 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/rtwo_usb.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/rtwo_usb.c b/bsd/dev/rtwo_usb.c
+new file mode 100755
+index 0000000..0356497
+--- /dev/null
++++ b/bsd/dev/rtwo_usb.c
+@@ -0,0 +1,560 @@
++/*
++ * rtwo (patch 0088): the console log over USB while iOS runs.
++ *
++ * The phone is a fastboot device again, as in the shim (same IDs, so
++ * Windows' WinUSB binding and fastboot.exe work unchanged; sweet's CDC-ECM
++ * link needs a driver Windows lacks). On the PC:
++ *   fastboot oem log            snapshot the 4 MiB console ring (sweet_ufs.c)
++ *   fastboot get_staged log.txt upload it
++ * ABL left the DWC_usb31 at 0x0a600000 powered and clocked and the shim
++ * halted it before XNU started, so only the device controller is restarted,
++ * exactly as shim/usb.c does on this phone; the polled ep0 state machine is
++ * the shim's, DMA handling (kmem_alloc_contig + cache maintenance, DMA is not
++ * cache coherent) is sweet's 0073. No interrupt, no GCC/PHY access. Nothing
++ * here prints after start-up: its output would feed the log it serves.
++ * Boot-arg rtwousb=0 leaves the controller alone.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/reboot.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t sweet_log_position(void);
++
++
++#define DWC3_PA         0x0a600000
++#define DWC3_SIZE       0x100000        /* core + QSCRATCH (+0xf8800) */
++#define GEVNTADRLO      0xc400
++#define GEVNTADRHI      0xc404
++#define GEVNTSIZ        0xc408
++#define GEVNTCOUNT      0xc40c
++#define DCFG            0xc700
++#define DCTL            0xc704
++#define DEVTEN          0xc708
++#define DSTS            0xc70c
++#define DALEPENA        0xc720
++#define DEPCMDPAR2(n)   (0xc800 + 0x10 * (n))
++#define DEPCMDPAR1(n)   (0xc804 + 0x10 * (n))
++#define DEPCMDPAR0(n)   (0xc808 + 0x10 * (n))
++#define DEPCMD(n)       (0xc80c + 0x10 * (n))
++#define QS_HS_PHY_CTRL  (0xf8800 + 0x10)
++#define QS_SS_PHY_CTRL  (0xf8800 + 0x30)
++
++#define DCTL_RUN_STOP   (1u << 31)
++#define DCTL_CSFTRST    (1u << 30)
++#define DSTS_DEVCTRLHLT (1u << 22)
++#define DEPCMD_SETEPCONFIG      1
++#define DEPCMD_SETTRANSFRESOURCE 2
++#define DEPCMD_SETSTALL         4
++#define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8
++#define DEPCMD_DEPSTARTCFG      9
++#define DEPCMD_CMDACT           (1u << 10)
++#define DEPCMD_HIPRI_FORCERM    (1u << 11)
++#define TRB_HWO         (1u << 0)
++#define TRB_LST         (1u << 1)
++#define TRB_ISP_IMI     (1u << 10)
++#define TRB_IOC         (1u << 11)
++#define TRBCTL_NORMAL   (1u << 4)
++#define TRBCTL_SETUP    (2u << 4)
++#define TRBCTL_STATUS2  (3u << 4)
++#define TRBCTL_STATUS3  (4u << 4)
++#define TRBCTL_DATA     (5u << 4)
++
++#define EP_BULK_OUT     2
++#define EP_BULK_IN      3
++#define BULK_MPS        512
++
++/* DMA area: one contiguous allocation. */
++#define D_EVT           0x0000
++#define EVT_SIZE        0x1000
++#define D_TRB(ep)       (0x1000 + 16 * (ep))
++#define D_SETUP         0x1080
++#define D_EP0           0x1100
++#define D_CMD           0x1400
++#define D_RESP          0x1600
++#define D_LOG           0x4000
++#define LOG_MAX         (4u << 20)      /* = SWEET_LOG_SIZE */
++#define D_SIZE          (D_LOG + LOG_MAX)
++
++enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS };
++
++static struct {
++	vm_offset_t dwc, dma;
++	uint64_t dma_pa;
++	uint32_t evt_pos;
++	int ep0_state, ep0_in, configured, reset;
++	int done[4], active[4];
++	uint32_t rsc[4];
++	uint32_t log_len;
++	int sleep_chan;
++} ru;
++
++static inline uint32_t
++rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(ru.dwc + off);
++}
++
++static inline void
++wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(ru.dwc + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static inline uint8_t *
++dma(uint32_t off)
++{
++	return (uint8_t *)(ru.dma + off);
++}
++
++/* Clean + invalidate: before the controller reads, and before we read what it wrote. */
++static void
++dsync(uint32_t off, uint32_t len)
++{
++	flush_dcache64((addr64_t)(ru.dma_pa + off), len, TRUE);
++}
++
++static void
++sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ru.sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++deadline_ms(unsigned ms)
++{
++	uint64_t d;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &d);
++	return d;
++}
++
++static int
++epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
++{
++	wr(DEPCMDPAR0(ep), p0);
++	wr(DEPCMDPAR1(ep), p1);
++	wr(DEPCMDPAR2(ep), p2);
++	wr(DEPCMD(ep), cmd | DEPCMD_CMDACT);
++	for (int i = 0; i < 100000; i++) {
++		uint32_t v = rd(DEPCMD(ep));
++		if (!(v & DEPCMD_CMDACT)) {
++			return (v >> 12) & 0xf;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++static void
++start(unsigned ep, uint32_t off, uint32_t len, uint32_t ctl)
++{
++	volatile uint32_t *t = (volatile uint32_t *)dma(D_TRB(ep));
++	uint64_t bpa = ru.dma_pa + off, tpa = ru.dma_pa + D_TRB(ep);
++
++	if (len) {
++		dsync(off, len);
++	}
++	t[0] = (uint32_t)bpa;
++	t[1] = (uint32_t)(bpa >> 32);
++	t[2] = len;
++	t[3] = ctl | TRB_HWO | TRB_LST | TRB_ISP_IMI | TRB_IOC;
++	dsync(D_TRB(ep), 16);
++	ru.done[ep] = 0;
++	if (epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0) {
++		ru.active[ep] = 1;
++		ru.rsc[ep] = (rd(DEPCMD(ep)) >> 16) & 0x7f;
++	}
++}
++
++static void
++end_xfer(unsigned ep)
++{
++	if (ru.active[ep]) {
++		epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (ru.rsc[ep] << 16), 0, 0, 0);
++		ru.active[ep] = 0;
++	}
++}
++
++static void
++ep0_setup_start(void)
++{
++	ru.ep0_state = EP0_SETUP;
++	start(0, D_SETUP, 8, TRBCTL_SETUP);
++}
++
++/* Same IDs as the shim (Motorola's fastboot 22b8:2e81, WinUSB already bound); serial differs. */
++static const uint8_t dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++	0xb8, 0x22, 0x81, 0x2e, 0x00, 0x01, 1, 2, 3, 1,
++};
++static const uint8_t qual_desc[10] = { 10, 6, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0 };
++static const uint8_t cfg_desc[32] = {
++	9, 2, 32, 0, 1, 1, 0, 0x80, 250,
++	9, 4, 0, 0, 2, 0xff, 0x42, 0x03, 0,     /* fastboot: ff/42/03 */
++	7, 5, 0x81, 2, 0x00, 0x02, 0,
++	7, 5, 0x01, 2, 0x00, 0x02, 0,
++};
++static const char *const strings[] = { NULL, "rtwo", "rtwo iOS kernel log", "rtwo-xnu" };
++
++static uint32_t
++copy_out(const uint8_t *d, uint32_t n)
++{
++	memcpy(dma(D_EP0), d, n);
++	return n;
++}
++
++static uint32_t
++string_desc(unsigned idx)
++{
++	uint8_t *b = dma(D_EP0);
++
++	if (idx == 0) {
++		b[0] = 4; b[1] = 3; b[2] = 0x09; b[3] = 0x04;
++		return 4;
++	}
++	if (idx >= sizeof(strings) / sizeof(strings[0])) {
++		return 0;
++	}
++	uint32_t n = 2;
++	for (const char *s = strings[idx]; *s; s++) {
++		b[n++] = (uint8_t)*s;
++		b[n++] = 0;
++	}
++	b[0] = (uint8_t)n;
++	b[1] = 3;
++	return n;
++}
++
++static int
++bulk_config(void)
++{
++	return epcmd(EP_BULK_OUT, DEPCMD_SETEPCONFIG, (2u << 1) | (BULK_MPS << 3),
++	           (1u << 8) | ((uint32_t)EP_BULK_OUT << 25), 0) ||
++	       epcmd(EP_BULK_IN, DEPCMD_SETEPCONFIG, (2u << 1) | (BULK_MPS << 3) | (1u << 22),
++	           (1u << 8) | ((uint32_t)EP_BULK_IN << 25), 0);
++}
++
++static void
++ep0_request(void)
++{
++	dsync(D_SETUP, 8);
++	const uint8_t *st = dma(D_SETUP);
++	uint8_t type = st[0], req = st[1];
++	uint16_t value = (uint16_t)(st[2] | st[3] << 8);
++	uint16_t length = (uint16_t)(st[6] | st[7] << 8);
++	uint32_t n = 0;
++	int ok = 1;
++
++	end_xfer(1);    /* a data stage the host abandoned (shim, 2026-11-29) */
++	ru.ep0_in = (type & 0x80) != 0;
++	if (type & 0x60) {
++		ok = 0;
++	} else if (req == 6) {
++		switch (value >> 8) {
++		case 1: n = copy_out(dev_desc, sizeof(dev_desc)); break;
++		case 2: n = copy_out(cfg_desc, sizeof(cfg_desc)); break;
++		case 3: n = string_desc(value & 0xff); ok = n != 0; break;
++		case 6: n = copy_out(qual_desc, sizeof(qual_desc)); break;
++		default: ok = 0; break;
++		}
++	} else if (req == 5) {
++		wr(DCFG, (rd(DCFG) & ~(0x7fu << 3)) | ((uint32_t)(value & 0x7f) << 3));
++	} else if (req == 9) {
++		end_xfer(EP_BULK_OUT);
++		end_xfer(EP_BULK_IN);
++		if (value == 1) {
++			ok = bulk_config() == 0;
++			if (ok) {
++				wr(DALEPENA, rd(DALEPENA) | (1u << EP_BULK_OUT) | (1u << EP_BULK_IN));
++			}
++		}
++		ru.configured = ok && value == 1;
++	} else if (req == 8) {
++		dma(D_EP0)[0] = (uint8_t)ru.configured;
++		n = 1;
++	} else if (req == 0) {
++		dma(D_EP0)[0] = 0;
++		dma(D_EP0)[1] = 0;
++		n = 2;
++	} else if (req == 1 || req == 3 || req == 11) {
++	} else {
++		ok = 0;
++	}
++	if (!ok) {
++		epcmd(0, DEPCMD_SETSTALL, 0, 0, 0);
++		ep0_setup_start();
++	} else if (length == 0) {
++		ru.ep0_state = EP0_WAIT_STATUS2;
++	} else {
++		ru.ep0_state = EP0_DATA;
++		if (ru.ep0_in) {
++			start(1, D_EP0, n < length ? n : length, TRBCTL_DATA);
++		} else {
++			start(0, D_EP0, 64, TRBCTL_DATA);
++		}
++	}
++}
++
++static void
++handle_event(uint32_t ev)
++{
++	if (ev & 1) {
++		uint32_t type = (ev >> 8) & 0xf;
++		if (type == 0 || type == 1) {           /* disconnect, USB reset */
++			wr(DCFG, rd(DCFG) & ~(0x7fu << 3));
++			end_xfer(EP_BULK_OUT);
++			end_xfer(EP_BULK_IN);
++			ru.configured = 0;
++			ru.reset = 1;
++		} else if (type == 2) {                 /* connect done: ep0 max packet 64 */
++			epcmd(0, DEPCMD_SETEPCONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10), 0);
++			epcmd(1, DEPCMD_SETEPCONFIG, (64u << 3) | (2u << 30), (1u << 8) | (1u << 10) | (1u << 25), 0);
++		}
++		return;
++	}
++	unsigned ep = (ev >> 1) & 0x1f, type = (ev >> 6) & 0xf, status = (ev >> 12) & 0xf;
++	if (ep >= 4) {
++		return;
++	}
++	if (type == 1) {
++		ru.active[ep] = 0;
++	}
++	if (ep >= 2) {
++		if (type == 1) {
++			ru.done[ep] = 1;
++		}
++		return;
++	}
++	if (type == 1) {
++		if (ru.ep0_state == EP0_SETUP) {
++			ep0_request();
++		} else if (ru.ep0_state == EP0_DATA) {
++			ru.ep0_state = EP0_WAIT_STATUS3;
++		} else if (ru.ep0_state == EP0_STATUS) {
++			ep0_setup_start();
++		}
++	} else if (type == 3 && status == 2 &&
++	    (ru.ep0_state == EP0_WAIT_STATUS2 || ru.ep0_state == EP0_WAIT_STATUS3)) {
++		uint32_t ctl = ru.ep0_state == EP0_WAIT_STATUS3 ? TRBCTL_STATUS3 : TRBCTL_STATUS2;
++		ru.ep0_state = EP0_STATUS;
++		start(ep, D_EP0, 0, ctl);
++	}
++}
++
++static void
++pump(void)
++{
++	uint32_t count = rd(GEVNTCOUNT) & 0xffff;
++
++	for (uint32_t i = 0; i < count; i += 4) {
++		dsync(D_EVT + ru.evt_pos, 4);
++		uint32_t ev = *(volatile uint32_t *)dma(D_EVT + ru.evt_pos);
++		ru.evt_pos = (ru.evt_pos + 4) % EVT_SIZE;
++		handle_event(ev);
++	}
++	if (count) {
++		wr(GEVNTCOUNT, count);
++	}
++}
++
++/* Bulk transfer done? 0 on reset/disconnect or (limit_ms) when the host stops reading. */
++static int
++wait_done(unsigned ep, unsigned limit_ms)
++{
++	uint64_t give_up = limit_ms ? deadline_ms(limit_ms) : ~0ULL;
++
++	ru.reset = 0;
++	for (;;) {
++		pump();
++		if (ru.done[ep]) {
++			return 1;
++		}
++		if (ru.reset) {
++			return 0;
++		}
++		if (mach_absolute_time() > give_up) {
++			end_xfer(ep);
++			return 0;
++		}
++		sleep_ms(1);
++	}
++}
++
++static int
++reply(const char *status, const char *arg)
++{
++	char *r = (char *)dma(D_RESP);
++	uint32_t n = (uint32_t)strlcpy(r, status, 64);
++
++	if (arg) {
++		n = (uint32_t)strlcat(r, arg, 64);
++	}
++	start(EP_BULK_IN, D_RESP, MIN(n, 63u), TRBCTL_NORMAL);
++	return wait_done(EP_BULK_IN, 10000);
++}
++
++static void
++hex32(char *out, uint32_t v)
++{
++	for (int i = 7; i >= 0; i--, v >>= 4) {
++		out[i] = "0123456789abcdef"[v & 0xf];
++	}
++	out[8] = 0;
++}
++
++/* Snapshot the newest console bytes (at most the whole 4 MiB ring) in order. */
++static void
++log_snapshot(void)
++{
++	uint64_t total = sweet_log_position();
++	uint64_t pos = total > LOG_MAX ? total - LOG_MAX : 0;
++	uint32_t n = 0;
++
++	while (n < LOG_MAX) {
++		uint32_t got = sweet_log_copy(&pos, (char *)dma(D_LOG + n), LOG_MAX - n);
++		if (got == 0) {
++			break;
++		}
++		n += got;
++	}
++	ru.log_len = n;
++}
++
++static void
++command(const char *c)
++{
++	char hex[9];
++
++	if (strcmp(c, "getvar:product") == 0) {
++		reply("OKAY", "rtwo-xnu");
++	} else if (strcmp(c, "getvar:version") == 0) {
++		reply("OKAY", "0.4");
++	} else if (strcmp(c, "getvar:max-download-size") == 0) {
++		reply("OKAY", "0x00000000");
++	} else if (strcmp(c, "oem log") == 0) {
++		log_snapshot();
++		hex32(hex, ru.log_len);
++		reply("INFO", hex);
++		reply("OKAY", "");
++	} else if (strcmp(c, "upload") == 0) {
++		hex32(hex, ru.log_len);
++		if (reply("DATA", hex) && ru.log_len) {
++			start(EP_BULK_IN, D_LOG, ru.log_len, TRBCTL_NORMAL);
++			if (!wait_done(EP_BULK_IN, 30000)) {
++				return;
++			}
++		}
++		reply("OKAY", "");
++	} else if (strcmp(c, "reboot") == 0 || strcmp(c, "reboot-bootloader") == 0) {
++		/* PSCI reset; this ABL ignores the bootloader reason, so Android boots. */
++		reply("OKAY", "");
++		delay(200000);
++		(void)reboot_kernel(RB_AUTOBOOT | RB_NOSYNC | RB_QUICK, "rtwo usb reboot");
++	} else {
++		reply("FAIL", "rtwo-xnu: only getvar, oem log, upload, reboot");
++	}
++}
++
++static void
++rtwo_usb_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	/* Device controller soft reset; PHYs and global setup stay as ABL left them. */
++	wr(DCTL, DCTL_CSFTRST);
++	for (int i = 0; i < 500 && (rd(DCTL) & DCTL_CSFTRST); i++) {
++		delay(1000);
++	}
++	if (rd(DCTL) & DCTL_CSFTRST) {
++		printf("RTWO USB: soft reset stuck\n");
++		return;
++	}
++	wr(GEVNTADRLO, (uint32_t)(ru.dma_pa + D_EVT));
++	wr(GEVNTADRHI, (uint32_t)((ru.dma_pa + D_EVT) >> 32));
++	wr(GEVNTSIZ, (1u << 31) | EVT_SIZE);    /* interrupt masked: polled */
++	wr(GEVNTCOUNT, rd(GEVNTCOUNT) & 0xffff);
++	wr(DCFG, rd(DCFG) & ~(7u | (0x7fu << 3)));      /* high speed, address 0 */
++	wr(DEVTEN, 0x7);                        /* disconnect, reset, connect done */
++	int err = epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0);
++	err = err ? err : epcmd(0, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10), 0);
++	err = err ? err : epcmd(1, DEPCMD_SETEPCONFIG, 512u << 3, (1u << 8) | (1u << 10) | (1u << 25), 0);
++	for (unsigned ep = 0; ep < 4 && !err; ep++) {
++		err = epcmd(ep, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0);
++	}
++	if (err) {
++		printf("RTWO USB: endpoint setup failed (%d)\n", err);
++		return;
++	}
++	wr(DALEPENA, 0x3);
++	ep0_setup_start();
++	/* VBUS session in software, as the shim (Linux dwc3_qcom_vbus_override_enable). */
++	wr(QS_HS_PHY_CTRL, rd(QS_HS_PHY_CTRL) | (1u << 20) | (1u << 28));
++	wr(QS_SS_PHY_CTRL, rd(QS_SS_PHY_CTRL) | (1u << 24));
++	wr(DCTL, rd(DCTL) | DCTL_RUN_STOP);
++	printf("RTWO USB: log device running (fastboot oem log + get_staged)\n");
++
++	for (;;) {
++		while (!ru.configured) {
++			pump();
++			sleep_ms(5);
++		}
++		while (ru.configured) {
++			start(EP_BULK_OUT, D_CMD, BULK_MPS, TRBCTL_NORMAL);
++			if (!wait_done(EP_BULK_OUT, 0)) {
++				break;
++			}
++			dsync(D_TRB(EP_BULK_OUT), 16);
++			dsync(D_CMD, BULK_MPS);
++			uint32_t n = BULK_MPS - (((volatile uint32_t *)dma(D_TRB(EP_BULK_OUT)))[2] & 0xffffff);
++			char c[65];
++			n = MIN(n, 64u);
++			memcpy(c, dma(D_CMD), n);
++			c[n] = 0;
++			command(c);
++		}
++	}
++}
++
++static void
++rtwo_usb_start(void)
++{
++	uint32_t enabled = 1;
++	thread_t thread;
++
++	PE_parse_boot_argn("rtwousb", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	ru.dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
++	if (ru.dwc == 0 || kmem_alloc_contig(kernel_map, &ru.dma, D_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("RTWO USB: no mapping or DMA memory\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)ru.dma);
++	if (!pn) {
++		return;
++	}
++	ru.dma_pa = ptoa_64(pn);
++	if (kernel_thread_start(rtwo_usb_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, rtwo_usb_start);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
