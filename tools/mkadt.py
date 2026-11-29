@@ -162,7 +162,9 @@ def build(seed=None, qemu=False, highmem=False, rtwo=False):
         cpu_nodes.append(node(f'cpu{core}', [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr(RTWO['cpu_compat'][core] if rtwo else 'qcom,kryo470') + cstr('ARM,v8')),
+            # 'qcom,kryo470' is what SweetCPU (0018) matches: without it no CPU
+            # registers and kperf_init_early waits for ml_set_max_cpus forever (rtwo, 0086).
+            ('compatible', cstr('qcom,kryo470') + (cstr(RTWO['cpu_compat'][core]) if rtwo else b'') + cstr('ARM,v8')),
             ('reg', u32(core << 8)),  # actual MPIDR Aff1:Aff0, NOT logical ID
             ('cpu-id', u32(core)),   # descriptive: XNU assigns IDs by DT order
             ('cluster-id', u32(0)),  # descriptive; see ml_parse_cpu_topology

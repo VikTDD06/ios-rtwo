@@ -150,6 +150,18 @@ interrupted PCs, and every 10 s one line per off-CPU thread with a stack and
 no continuation: tid, state, wait event, 6 return addresses (unslid, low 28
 bits: prefix 0xfffffe00). No W line = timed waits never wake.
 
+**0086 result (CI 46273787762, booted 16:47:57, photo 16:51): ROOT CAUSE of
+the stall.** `W90 up373s thr19 hb11172/11172/0/34746`: timed waits wake, 11k
+vtimer IRQs, no spurious. All 6 IRQ samples = machine_idle+0xfc: the CPU is
+idle. Only two threads blocked with a stack: IOService::terminateThread
+(normal) and the bootstrap thread in lck_mtx_sleep on `max_cpus_initialized`
+<- ml_wait_max_cpus <- kperf_init_early. ml_set_max_cpus comes only from
+SweetCPU::start (0018), which matches IONameMatch `qcom,kryo470`; `mkadt
+--rtwo` had replaced the CPU compatible with arm,cortex-a510/... so no CPU
+driver ever started. Fix in tools/mkadt.py: compatible = qcom,kryo470 +
+the real core name + ARM,v8 (sweet/QEMU trees byte-identical). Symbolicate
+screen addresses with `tools/rtwo-sym.py KERNEL HEX...`.
+
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
 27** (sweet: 19), NS physical 30; CPUs MPIDR 0x000..0x700 (Aff1 = core, as
