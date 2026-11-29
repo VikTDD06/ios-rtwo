@@ -137,6 +137,18 @@ stride), WAKER 0, IGROUPR0 already all group 1; **vtimer INTID 27: 30 IRQs in
 configures them (pe_fiq.c also ORs GICD_CTLR with ARE_NS|Grp1A|Grp1).
 XNU uses CNTVCT + CNTV_TVAL (relative), so a CNTVOFF offset cannot matter
 either. Next: boot with `-v io=0x4` (driver start logging), started 13:46:29.
+Result: same stop after AppleCLCD, nothing new in 5+ min.
+
+**0085 heartbeat (CI 46260535091, booted 2026-11-29 14:40:35):** the user
+sees two squares at the top right, both cycling colours continuously, so IRQs
+keep reaching sleh_irq while XNU is silent. Which two slots is not certain:
+slot 0 (x 1048-1071) may sit under the curved edge / rounded corner.
+**Patch 0086 (stall watch)**: kernel thread (STARTUP THREAD_CALL, MAXPRI_KERNEL)
+wakes every 2 s and draws, without printf, at rows 44-73 (yellow on blue):
+`W<tick> up<s> thr<n> hb<vtimer>/<irq>/<spurious>/<dec>`, `I<n>` + 6 sampled
+interrupted PCs, and every 10 s one line per off-CPU thread with a stack and
+no continuation: tid, state, wait event, 6 return addresses (unslid, low 28
+bits: prefix 0xfffffe00). No W line = timed waits never wake.
 
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID

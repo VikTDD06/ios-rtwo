@@ -1,0 +1,239 @@
+diff --git a/osfmk/arm64/rtwo_watch.c b/osfmk/arm64/rtwo_watch.c
+new file mode 100644
+index 0000000..bec75e2
+--- /dev/null
++++ b/osfmk/arm64/rtwo_watch.c
+@@ -0,0 +1,153 @@
++/*
++ * rtwo stall finder (patch 0086). On the Edge 40 Pro XNU goes quiet after
++ * "SWEET FB: AppleCLCD" although timer IRQs keep arriving (0085 heartbeat,
++ * 2026-11-29). Nothing here uses printf: the console itself may be what is
++ * stuck. Bottom of the screen, 16x32 cells, yellow on blue:
++ *   row 44  W<ticks> up<s> thr<n> hb<vtimer>/<irq>/<spurious>/<decrementer>
++ *   row 45  I<n> + the last 6 interrupted PCs (vtimer IRQ entry)
++ *   row 46+ one line per thread that has a kernel stack and no continuation:
++ *           tid, state, wait event, 6 return addresses
++ * Addresses are unslid and printed as the low 28 bits: add 0xfffffe0000000000
++ * and look them up in kernel.development.sweet (heap events print as h+raw).
++ */
++#include <arm64/sweet_early.h>
++
++#if defined(SWEET)
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/sched.h>
++#include <kern/sched_prim.h>
++#include <kern/thread_kernel_state.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <mach/vm_param.h>
++#include <kern/misc_protos.h>
++
++#define RW_ROW_TICK	44
++#define RW_ROW_IRQ	45
++#define RW_ROW_THR	46
++#define RW_ROW_END	73	/* EARLY_ROWS - 1 */
++#define RW_FRAMES	6
++
++static uint32_t rw_pc[RW_FRAMES];
++static unsigned int rw_irqs;
++
++static uint32_t
++rw_text(uint64_t addr)
++{
++	return (uint32_t)(VM_KERNEL_UNSLIDE(addr) & 0xfffffff);
++}
++
++/* vtimer IRQ entry (sleh.c): where was the CPU? */
++void
++rtwo_watch_irq(uint64_t pc)
++{
++	char line[80];
++	unsigned int n = ++rw_irqs;
++
++	rw_pc[n % RW_FRAMES] = rw_text(pc);
++	if (n % 64) {
++		return;
++	}
++	snprintf(line, sizeof(line), "I%u %07x %07x %07x %07x %07x %07x", n,
++	    rw_pc[(n + 1) % RW_FRAMES], rw_pc[(n + 2) % RW_FRAMES], rw_pc[(n + 3) % RW_FRAMES],
++	    rw_pc[(n + 4) % RW_FRAMES], rw_pc[(n + 5) % RW_FRAMES], rw_pc[n % RW_FRAMES]);
++	sweet_early_text_row(RW_ROW_IRQ, line);
++}
++
++/* One line for a thread blocked off-CPU with its own stack; 0 if not shown. */
++static int
++rw_thread_line(thread_t t, char *line, size_t len)
++{
++	vm_offset_t lo = t->kernel_stack, hi = lo + kernel_stack_size;
++	uint32_t f[RW_FRAMES] = {0};
++	char ev[12];
++
++	if (lo == 0 || t->continuation != NULL || t == current_thread()) {
++		return 0;
++	}
++	arm_kernel_saved_state_t *ks = &thread_get_kernel_state(t)->machine.ss;
++	uint64_t fp = ks->fp;
++	f[0] = rw_text(ks->lr);
++	for (int i = 1; i < RW_FRAMES && fp >= lo && fp + 16 <= hi && !(fp & 7); i++) {
++		uint64_t *frame = (uint64_t *)fp;
++		f[i] = rw_text(frame[1]);
++		if (frame[0] <= fp) {
++			break;	/* stacks grow down: the caller's frame is higher */
++		}
++		fp = frame[0];
++	}
++	uint64_t e = (uint64_t)t->wait_event;
++	if (VM_KERNEL_IS_SLID(e)) {
++		snprintf(ev, sizeof(ev), "%08x", (uint32_t)VM_KERNEL_UNSLIDE(e));
++	} else {
++		snprintf(ev, sizeof(ev), "h%07x", (uint32_t)(e & 0xfffffff));
++	}
++	snprintf(line, len, "%3x %x %s %07x %07x %07x %07x %07x %07x",
++	    (uint32_t)(thread_tid(t) & 0xfff), t->state & 0xf, ev,
++	    f[0], f[1], f[2], f[3], f[4], f[5]);
++	return 1;
++}
++
++static void
++rw_dump_threads(void)
++{
++	char line[80];
++	unsigned int row = RW_ROW_THR, more = 0;
++	thread_t t;
++
++	if (!lck_mtx_try_lock(&tasks_threads_lock)) {
++		sweet_early_text_row(RW_ROW_THR, "threads list locked");
++		return;
++	}
++	queue_iterate(&threads, t, thread_t, threads) {
++		if (!rw_thread_line(t, line, sizeof(line))) {
++			continue;
++		}
++		if (row < RW_ROW_END) {
++			sweet_early_text_row(row++, line);
++		} else {
++			more++;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	snprintf(line, sizeof(line), "end (+%u more)", more);
++	sweet_early_text_row(row++, line);
++	while (row <= RW_ROW_END) {
++		sweet_early_text_row(row++, "");
++	}
++}
++
++static void
++rtwo_watch_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	char line[80];
++
++	for (unsigned int tick = 1;; tick++) {
++		assert_wait_timeout((event_t)&rw_irqs, THREAD_UNINT, 2000, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++		uint64_t up;
++		absolutetime_to_nanoseconds(mach_absolute_time(), &up);
++		up /= NSEC_PER_SEC;
++		snprintf(line, sizeof(line), "W%u up%llus thr%d hb%u/%u/%u/%u", tick, up, threads_count,
++		    sweet_early_heartbeat_count(0), sweet_early_heartbeat_count(1),
++		    sweet_early_heartbeat_count(2), sweet_early_heartbeat_count(3));
++		sweet_early_text_row(RW_ROW_TICK, line);
++		if (tick % 5 == 0) {
++			rw_dump_threads();
++		}
++	}
++}
++
++static void
++rtwo_watch_start(void)
++{
++	thread_t thread;
++
++	if (kernel_thread_start_priority(rtwo_watch_thread, NULL, MAXPRI_KERNEL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_LAST, rtwo_watch_start);
++#endif /* SWEET */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e4c8f04..5df645e 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1872,6 +1872,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	}
+ 	if (intid == sweet_vtimer_intid) {
+ 		sweet_early_heartbeat(0);
++		rtwo_watch_irq(get_saved_state_pc(state));	/* rtwo 0086 */
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index b2c6b01..f15c320 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -176,6 +176,37 @@ sweet_early_heartbeat(unsigned int slot)
+ 	}
+ }
+ 
++unsigned int
++sweet_early_heartbeat_count(unsigned int slot)
++{
++	return slot < 4 ? hb_count[slot] : 0;
++}
++
++/*
++ * rtwo 0086: one full text row (16x32 cells, yellow on blue, padded with
++ * spaces) through the fbcon mapping. No locks: usable from IRQ context and
++ * while the console is stuck.
++ */
++void
++sweet_early_text_row(unsigned int row, const char *s)
++{
++	volatile uint32_t *fb = hb_fb;
++
++	if (fb == NULL || row >= EARLY_ROWS) {
++		return;
++	}
++	for (unsigned int col = 0; col < EARLY_COLS; col++) {
++		const unsigned char *glyph = iso_font + (*s ? (unsigned char)*s++ : ' ') * 16;
++		for (unsigned int gy = 0; gy < 16 * EARLY_SCALE; gy++) {
++			volatile uint32_t *line = fb + (row * EARLY_CELL_H + gy) * hb_stride + col * EARLY_CELL_W;
++			for (unsigned int gx = 0; gx < 8 * EARLY_SCALE; gx++) {
++				line[gx] = (glyph[gy / EARLY_SCALE] & (1u << (gx / EARLY_SCALE))) ?
++				    0xffffff00u : 0xff000060u;
++			}
++		}
++	}
++}
++
+ void
+ sweet_early_disable(void)
+ {
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index fedc718..5ccb53c 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -14,6 +14,9 @@ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ void sweet_early_set_heartbeat_fb(volatile uint32_t *fb, uint32_t stride_px);
+ void sweet_early_heartbeat(unsigned int slot);
++unsigned int sweet_early_heartbeat_count(unsigned int slot);
++void sweet_early_text_row(unsigned int row, const char *s);
++void rtwo_watch_irq(uint64_t pc);
+ #else
+ static inline void sweet_early_heartbeat(unsigned int slot)
+ {
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index b0dad49..bfe20c8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -41,6 +41,7 @@ osfmk/arm/arm_timer.c		standard
+ osfmk/arm/arm_init.c	optional config_pmap_ppl
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
+ osfmk/arm64/sweet_early.c	standard
++osfmk/arm64/rtwo_watch.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+ osfmk/arm64/loose_ends.c	standard
