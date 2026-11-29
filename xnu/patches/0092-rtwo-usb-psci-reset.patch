@@ -1,0 +1,26 @@
+diff --git a/bsd/dev/rtwo_usb.c b/bsd/dev/rtwo_usb.c
+index 79f86d8..06368f1 100755
+--- a/bsd/dev/rtwo_usb.c
++++ b/bsd/dev/rtwo_usb.c
+@@ -16,7 +16,6 @@
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+-#include <sys/reboot.h>
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <kern/clock.h>
+@@ -470,7 +469,12 @@ command(const char *c)
+ 		/* PSCI reset; this ABL ignores the bootloader reason, so Android boots. */
+ 		reply("OKAY", "");
+ 		delay(200000);
+-		(void)reboot_kernel(RB_AUTOBOOT | RB_NOSYNC | RB_QUICK, "rtwo usb reboot");
++		/*
++		 * PSCI SYSTEM_RESET, as the shim does: reboot_kernel's orderly
++		 * shutdown panicked "Halt/Restart Timed Out" (2026-11-30 01:20).
++		 */
++		register uint64_t x0 __asm__("x0") = 0x84000009;
++		__asm__ volatile ("smc #0" : "+r"(x0) : : "memory");
+ 	} else {
+ 		reply("FAIL", "rtwo-xnu: only getvar, oem log, upload, reboot");
+ 	}
