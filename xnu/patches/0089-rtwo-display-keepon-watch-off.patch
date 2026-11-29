@@ -1,0 +1,65 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..5fec2a1 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -534,7 +534,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		break;
+ 	case kSweetFBRequestPowerChange:
+ 		if (args->scalarInputCount >= 1) {
+-			bool off = args->scalarInput[0] == 0;
++			/*
++			 * rtwo (0089): sweetfb_keepon=1 ignores "off" (auto-lock): with no
++			 * touch or buttons nothing can wake the display again.
++			 */
++			static uint32_t keepon = UINT32_MAX;
++			if (keepon == UINT32_MAX) {
++				keepon = 0;
++				PE_parse_boot_argn("sweetfb_keepon", &keepon, sizeof(keepon));
++			}
++			bool off = args->scalarInput[0] == 0 && !keepon;
+ 			IOLockLock(fFB->fLock);
+ 			if (off != fFB->fPowerOff) {
+ 				fFB->fPowerOff = off;
+diff --git a/osfmk/arm64/rtwo_watch.c b/osfmk/arm64/rtwo_watch.c
+index 106866c..e5febb5 100644
+--- a/osfmk/arm64/rtwo_watch.c
++++ b/osfmk/arm64/rtwo_watch.c
+@@ -22,6 +22,7 @@
+ #include <kern/locks.h>
+ #include <mach/vm_param.h>
+ #include <kern/misc_protos.h>
++#include <pexpert/pexpert.h>
+ 
+ #define RW_ROW_TICK	44
+ #define RW_ROW_IRQ	45
+@@ -31,6 +32,7 @@
+ 
+ static uint32_t rw_pc[RW_FRAMES];
+ static unsigned int rw_irqs;
++static int rw_off;	/* boot-arg rtwowatch=0 (0089): nothing drawn over the GUI */
+ 
+ static uint32_t
+ rw_text(uint64_t addr)
+@@ -43,6 +45,9 @@ void
+ rtwo_watch_irq(uint64_t pc)
+ {
+ 	char line[80];
++	if (rw_off) {
++		return;
++	}
+ 	unsigned int n = ++rw_irqs;
+ 
+ 	rw_pc[n % RW_FRAMES] = rw_text(pc);
+@@ -143,6 +148,12 @@ static void
+ rtwo_watch_start(void)
+ {
+ 	thread_t thread;
++	uint32_t on = 1;
++
++	if (PE_parse_boot_argn("rtwowatch", &on, sizeof(on)) && !on) {
++		rw_off = 1;
++		return;
++	}
+ 
+ 	if (kernel_thread_start_priority(rtwo_watch_thread, NULL, MAXPRI_KERNEL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
