@@ -1,0 +1,130 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a1f2a91..44f94e9 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <arm64/machine_machdep.h>
++#include <arm64/sweet_early.h>
+ #include <arm64/proc_reg.h>
+ #include <arm/machine_cpu.h>
+ #include <arm/cpu_internal.h>
+@@ -2047,6 +2048,7 @@ ml_set_decrementer(uint32_t dec_value)
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
++	sweet_early_heartbeat(3);	/* rtwo 0085 */
+ 
+ 	if (cdp->cpu_set_decrementer_func) {
+ 		cdp->cpu_set_decrementer_func(dec_value);
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 24f1abc..e4c8f04 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <arm/caches_internal.h>
++#include <arm64/sweet_early.h>
+ #include <arm/cpu_data.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+@@ -1864,10 +1865,13 @@ sleh_irq(arm_saved_state_t *state)
+ 	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+ 	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
+ 
++	sweet_early_heartbeat(1);	/* rtwo 0085 */
+ 	if (intid >= 1020 && intid <= 1023) {
++		sweet_early_heartbeat(2);
+ 		return; /* spurious */
+ 	}
+ 	if (intid == sweet_vtimer_intid) {
++		sweet_early_heartbeat(0);
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1; /* Large */
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 68daef7..b2c6b01 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -135,6 +135,47 @@ sweet_early_relocate(uint64_t base)
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+ 
++/*
++ * rtwo heartbeat (patch 0085): XNU goes silent after AppleCLCD and its 30 s
++ * IORTC wait never ends, although the shim saw 30/30 virtual timer IRQs
++ * under Gunyah. Four 24x24 squares at the top right step through 8 colours
++ * every 16 events: 0 virtual timer IRQ, 1 any sleh_irq entry, 2 spurious
++ * INTID, 3 decrementer programmed. Drawn through the fbcon mapping only:
++ * the bootstrap alias is not kept once the fbcon runs.
++ */
++static volatile uint32_t *hb_fb;
++static uint32_t hb_stride;
++static unsigned int hb_count[4];
++
++void
++sweet_early_set_heartbeat_fb(volatile uint32_t *fb, uint32_t stride_px)
++{
++	hb_stride = stride_px;
++	__asm__ volatile("dmb ish" ::: "memory");
++	hb_fb = fb;
++}
++
++void
++sweet_early_heartbeat(unsigned int slot)
++{
++	static const uint32_t colors[8] = {
++		0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u,
++		0xffff00ffu, 0xff00ffffu, 0xffffffffu, 0xff808080u,
++	};
++	volatile uint32_t *fb = hb_fb;
++
++	if (slot >= 4 || (++hb_count[slot] & 15) || fb == NULL) {
++		return;
++	}
++	uint32_t c = colors[(hb_count[slot] >> 4) & 7];
++	uint32_t x0 = EARLY_WIDTH - 32u * (slot + 1u);
++	for (uint32_t y = 4; y < 28; y++) {
++		for (uint32_t x = 0; x < 24; x++) {
++			fb[y * hb_stride + x0 + x] = c;
++		}
++	}
++}
++
+ void
+ sweet_early_disable(void)
+ {
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index d7a25f2..fedc718 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -12,7 +12,13 @@ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
++void sweet_early_set_heartbeat_fb(volatile uint32_t *fb, uint32_t stride_px);
++void sweet_early_heartbeat(unsigned int slot);
+ #else
++static inline void sweet_early_heartbeat(unsigned int slot)
++{
++	(void)slot;
++}
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+ 	(void)stage;
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 19f27cd..e805cf1 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -836,6 +836,9 @@ fbcon_probe(void)
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+ 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
++	if (fbcon_base != NULL) {
++		sweet_early_set_heartbeat_fb(fbcon_base, fbcon_stride / 4);	/* rtwo 0085 */
++	}
+ 	sweet_early_mark(18, "fbcon mapping returned");
+ 	if (fbcon_base != NULL) {
+ 		register_serial_functions(&sweet_fbcon_serial_functions);
