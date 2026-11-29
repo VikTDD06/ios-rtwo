@@ -162,6 +162,20 @@ driver ever started. Fix in tools/mkadt.py: compatible = qcom,kryo470 +
 the real core name + ARM,v8 (sweet/QEMU trees byte-identical). Symbolicate
 screen addresses with `tools/rtwo-sym.py KERNEL HEX...`.
 
+**MILESTONE: USERSPACE PID 1 ON THE EDGE 40 PRO (2026-11-29 16:58:24, photo
+16:59).** Same 0086 kernel, ADT with qcom,kryo470 (`shim/out/rtwo.adt`),
+payload `shim/out/rtwo-0086-init.payload` (sweet-init as mockfs RAM disk).
+Screen: `SWEET CPU: 1/1 CPUs initialized, SGI1 verified`, MAC/AMFI/Sandbox,
+`SWEET HFS: hfs-627.100.6 registered`, mbinit, DLIL, netagent, all Skywalk
+self-tests PASSED, then repeated **`SWEET init: still alive`**. Watch rows:
+`W29 up270s thr51 hb3384/3385/0/16827`, CPU idle, only terminateThread
+blocked. Nothing written to the phone. Next (phase 4): the real iOS 16.7.16
+root in RAM. Sweet's root is ~12 GB used in a 16 GB HFS+ image: too big for
+RAM (9 GiB bank), so it needs trimming (HackiOS ram-budget style), and the
+loader must leave a large RAM disk in place instead of copying it (the
+staging buffer at 0x980000000 is inside the bank the kernel uses).
+IPSW: iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw, 6.17 GB, Apple CDN.
+
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
 27** (sweet: 19), NS physical 30; CPUs MPIDR 0x000..0x700 (Aff1 = core, as
