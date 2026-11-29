@@ -123,7 +123,20 @@ bootloader for the shim and `stage`d into ABL; ABL answered `oem boot` with
 `timeout`-killed `fastboot getvar` left the shim waiting forever on its
 reply. Fixes: replies now give up after 2 s (`wait_done(ep, limit_ms)`),
 and the PC scripts confirm `getvar product` = rtwo-shim before staging and
-never kill a client mid-command. Init payload started 2026-11-29 13:36:26.
+never kill a client mid-command. Init payload started 2026-11-29 13:36:26. Result
+(photo 13:37): identical stop after "SWEET FB: AppleCLCD ...".
+
+**GIC/timer under Gunyah (shim gictest.c, photo 2026-11-29 13:44):** GIC
+accesses must be single ldr/str without writeback (a post-indexed load gave
+ESR 0x96000010 at FAR 0x17100000: Gunyah emulates the GIC, cf. UniXNU
+ArmCpu.cpp). With that: ICC_SRE 1, CNTFRQ 19.2 MHz; GICD TYPER 0x016B001F,
+IIDR 0x47000070 (Gunyah vGIC), CTLR 0xD0 from ABL (DS=1, ARE, groups OFF)
+-> 0xD3 after |0x13; GICR at 0x17180000 TYPER 0x00000001 (VLPIS=0: 0x20000
+stride), WAKER 0, IGROUPR0 already all group 1; **vtimer INTID 27: 30 IRQs in
+300 ms, SGI 1: 10/10**. So the GIC and virtual timer work as sweet's XNU
+configures them (pe_fiq.c also ORs GICD_CTLR with ARE_NS|Grp1A|Grp1).
+XNU uses CNTVCT + CNTV_TVAL (relative), so a CNTVOFF offset cannot matter
+either. Next: boot with `-v io=0x4` (driver start logging), started 13:46:29.
 
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
