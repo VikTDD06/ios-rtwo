@@ -6,14 +6,14 @@ cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra ${EXTRA_CFLAGS:-}"
-OBJS="start.o rtwo.o console.o fdt.o usb.o loader.o"
+OBJS="start.o rtwo.o console.o fdt.o usb.o loader.o gictest.o"
 mkdir -p out
-for f in start.S rtwo.c console.c fdt.c usb.c loader.c; do
+for f in start.S rtwo.c console.c fdt.c usb.c loader.c gictest.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o
 done
 # The image runs wherever ABL puts it with no relocation pass: only the
 # header's image_size (start.o, linked at 0) may be an absolute address.
-abs=$(cd out && aarch64-linux-gnu-readelf -r rtwo.o console.o fdt.o usb.o loader.o | grep -c ABS64 || true)
+abs=$(cd out && aarch64-linux-gnu-readelf -r rtwo.o console.o fdt.o usb.o loader.o gictest.o | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations in C objects" >&2; exit 1; }
 $CC $CFLAGS -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N \
 	$(for o in $OBJS; do echo out/$o; done) -o out/shim.elf

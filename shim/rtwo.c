@@ -12,6 +12,7 @@
 #include "fdt.h"
 #include "usb.h"
 #include "loader.h"
+#include "gictest.h"
 
 #define IMEM_RESTART_REASON	0x146aa65cUL	/* kalama.dtsi msm-imem@146aa000, restart_reason@65c */
 #define RESTART_BOOTLOADER	0x77665500U	/* newer ABLs may read PMIC SDAM instead and boot Android */
@@ -94,6 +95,10 @@ static const char *dec(char *buf, uint32_t v)
 
 void exc_handler(uint64_t slot, uint64_t *regs)
 {
+	if (slot == 5) {	/* IRQ from current EL, SPx: only gic_test() unmasks them */
+		gic_irq();
+		return;
+	}
 	con_clear(BLUE);
 	con_hex2("PANIC", "slot=", slot, "el=", rsr("CurrentEL") >> 2);
 	con_str("STAGE", stage);
@@ -192,6 +197,10 @@ void shim_main(uint64_t dtb)
 	} else {
 		con_str("PIPE", "none found");
 	}
+	con_skip();
+
+	stage = "gic test";
+	gic_test();
 	con_skip();
 
 	stage = "usb";
