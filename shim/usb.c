@@ -164,14 +164,19 @@ static void start(unsigned ep, uint64_t buf, uint32_t len, uint32_t ctl)
 	}
 }
 
+static void end_xfer(unsigned ep)
+{
+	if (u.active[ep]) {
+		epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (u.rsc[ep] << 16), 0, 0, 0);
+		u.active[ep] = 0;
+	}
+}
+
 /* A host reset leaves bulk transfers armed; end them before reconfiguring. */
 static void end_bulk(void)
 {
-	for (unsigned ep = EP_BULK_OUT; ep <= EP_BULK_IN; ep++)
-		if (u.active[ep]) {
-			epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (u.rsc[ep] << 16), 0, 0, 0);
-			u.active[ep] = 0;
-		}
+	end_xfer(EP_BULK_OUT);
+	end_xfer(EP_BULK_IN);
 }
 
 static void ep0_setup_start(void)
@@ -363,24 +368,36 @@ static void pump(void)
 		wr(GEVNTCOUNT, count);
 }
 
-/* Wait for a bulk transfer; 0 if the host reset or unplugged us meanwhile. */
-static int wait_done(unsigned ep)
+/*
+ * Wait for a bulk transfer; 0 if the host reset or unplugged us meanwhile,
+ * or (limit_ms != 0) the host stopped reading: a fastboot client killed
+ * between command and response would otherwise leave the shim waiting on
+ * that response forever (2026-11-29).
+ */
+static int wait_done(unsigned ep, unsigned limit_ms)
 {
+	uint64_t give_up = limit_ms ? ticks() + ticks_per_s() / 1000 * limit_ms : ~0ULL;
+
 	u.reset = 0;
 	while (!u.done[ep]) {
 		pump();
 		if (u.reset || ticks() > u.idle_until)
 			return 0;
+		if (ticks() > give_up) {
+			end_xfer(ep);
+			con_str("USB", "host stopped reading");
+			return 0;
+		}
 	}
 	/* Any finished transfer is activity: a 3.75 GiB upload takes ~5 min. */
 	u.idle_until = ticks() + IDLE_SECONDS * ticks_per_s();
 	return 1;
 }
 
-static int bulk_send(uint64_t buf, uint32_t len)
+static int bulk_send(uint64_t buf, uint32_t len, unsigned limit_ms)
 {
 	start(EP_BULK_IN, buf, len, TRBCTL_NORMAL);
-	return wait_done(EP_BULK_IN);
+	return wait_done(EP_BULK_IN, limit_ms);
 }
 
 /* Receive up to len bytes (a short packet ends it early); -1 on reset. */
@@ -389,7 +406,7 @@ static int64_t bulk_recv(uint64_t buf, uint32_t len)
 	uint32_t size = (len + BULK_MPS - 1) & ~(BULK_MPS - 1U);	/* OUT TRBs are whole packets */
 
 	start(EP_BULK_OUT, buf, size, TRBCTL_NORMAL);
-	if (!wait_done(EP_BULK_OUT))
+	if (!wait_done(EP_BULK_OUT, 0))
 		return -1;
 	return size - (trb[EP_BULK_OUT][2] & 0xffffff);
 }
@@ -402,7 +419,7 @@ static int reply(const char *status, const char *arg)
 		resp_buf[n++] = (uint8_t)*status++;
 	while (arg && *arg && n < sizeof(resp_buf))
 		resp_buf[n++] = (uint8_t)*arg++;
-	return bulk_send((uintptr_t)resp_buf, n);
+	return bulk_send((uintptr_t)resp_buf, n, 2000);	/* clients read the reply at once */
 }
 
 static void hex32(char *out, uint32_t v)	/* 8 digits + NUL */
@@ -453,7 +470,7 @@ static int transfer(int in, uint64_t addr, uint32_t len)
 	while (len) {
 		uint32_t chunk = len < TRB_MAX ? len : TRB_MAX;
 		if (in) {
-			if (!bulk_send(addr, chunk))
+			if (!bulk_send(addr, chunk, 0))
 				return 0;
 		} else {
 			int64_t got = bulk_recv(addr, chunk);

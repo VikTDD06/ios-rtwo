@@ -117,6 +117,13 @@ Nothing after that for 3+ min (no "waiting for root device", no panic, no
 reset). Next: the same kernel with sweet-init as a mockfs RAM disk
 (`rtwo-0084-init.payload`); tools/mkinit.py now accepts the ELF object from
 `aarch64-linux-gnu-gcc -c tools/sweet-init.S` (no Apple clang needed).
+2026-11-28 17:35 attempt went wrong: the PC-side watcher took the phone's own
+bootloader for the shim and `stage`d into ABL; ABL answered `oem boot` with
+"not a supported oem command" (RAM download only, nothing written). Then a
+`timeout`-killed `fastboot getvar` left the shim waiting forever on its
+reply. Fixes: replies now give up after 2 s (`wait_done(ep, limit_ms)`),
+and the PC scripts confirm `getvar product` = rtwo-shim before staging and
+never kill a client mid-command. Init payload started 2026-11-29 13:36:26.
 
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
