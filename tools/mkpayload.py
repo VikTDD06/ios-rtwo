@@ -20,7 +20,7 @@ Payload layout (little endian, all offsets from payload start):
   0x048  char  cmdline[608]
   0x2a8  seg[nsegs] { u64 vmaddr, vmsize, file_off(in payload), file_size }
 
---ramdisk appends IMAGE as one more segment right after the kernel and moves
+--ramdisk appends IMAGE (streamed, last in the file) as one more segment right after the kernel and moves
 kernel_end past it, so the shim needs no changes: the image lands below the
 ADT and boot_args, inside topOfKernelData (never handed to the VM), and the
 ADT gets /chosen/memory-map "RAMDisk" = <phys, size> for IOFindBSDRoot to
@@ -157,18 +157,19 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
-    ramdisk = None
+    ramdisk = rd_seg = None
     if ramdisk_path:
-        image = open(ramdisk_path, 'rb').read()
-        rd_size = (len(image) + PAGE - 1) & ~(PAGE - 1)
+        # Streamed by __main__ after the ADT: an iOS root is GBs (WSL has ~7 GB).
+        rd_len = os.path.getsize(ramdisk_path)
+        rd_size = (rd_len + PAGE - 1) & ~(PAGE - 1)
         rd_va = kernel_end
         kernel_end = rd_va + rd_size
         rd_pa = rd_va - virt_base + PHYS_BASE
-        pieces.append((rd_va, rd_size, image))
+        rd_seg = (rd_va, rd_size, rd_len)
         adt_blob = add_ramdisk_to_adt(adt_blob, rd_pa, rd_size)
         ramdisk = (hex(rd_pa), hex(rd_size))
 
-    hdr_size = SEG_TABLE + 32 * len(pieces)
+    hdr_size = SEG_TABLE + 32 * (len(pieces) + (rd_seg is not None))
     out = bytearray(hdr_size)
     seg_table = []
     for vmaddr, vmsize, data in pieces:
@@ -179,8 +180,10 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     adt_off = len(out)
     out += adt_blob
     out += b'\0' * (-len(out) & 0xf)
+    if rd_seg:  # last in the file, written by __main__ from len(out) on
+        seg_table.append((rd_seg[0], rd_seg[1], len(out), rd_seg[2]))
 
-    struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(pieces))
+    struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(seg_table))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      PHYS_BASE, MEM_SIZE)
     cl = cmdline.encode()[:BOOT_LINE_LENGTH - 1]
@@ -188,7 +191,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
-                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
+                entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk,
+                size=len(out) + (rd_seg[2] + (-rd_seg[2] & 0xf) if rd_seg else 0),
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -200,7 +204,14 @@ if __name__ == '__main__':
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     a = ap.parse_args()
     blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
-    open(a.out, 'wb').write(blob)
+    with open(a.out, 'wb') as f:
+        f.write(blob)
+        if a.ramdisk:  # the last segment starts at len(blob)
+            with open(a.ramdisk, 'rb') as r:
+                while chunk := r.read(64 << 20):
+                    f.write(chunk)
+            f.write(b'\0' * (-f.tell() & 0xf))
+        assert f.tell() == info['size'], (f.tell(), info['size'])
     for k, v in info.items():
         if k != 'segs':
             print(f'{k}: {v}')

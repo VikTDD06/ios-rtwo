@@ -108,6 +108,8 @@ const char *loader_boot_payload(uintptr_t payload, uint64_t len)
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
+		if (s->file_size >> 26)	/* a RAM disk: uncached copy, can take a while */
+			con_hex2("COPY", "MiB=", s->file_size >> 20, "to=", dst);
 		copy64(dst, payload + s->file_off, s->file_size);
 		if (s->vmsize > s->file_size)
 			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));

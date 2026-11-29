@@ -176,6 +176,17 @@ loader must leave a large RAM disk in place instead of copying it (the
 staging buffer at 0x980000000 is inside the bank the kernel uses).
 IPSW: iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw, 6.17 GB, Apple CDN.
 
+**Large RAM disk support (2026-11-29, phone-checked with sweet-init):** the
+shim receives a download at the top of the bank (ends at 0xb00000000, max
+0xffff0000), so copying kernel + RAM disk down to 0x8c0000000 cannot overlap
+the source; mkpayload streams the ramdisk (last in the file). Booted 17:27:08,
+`still alive` as before. IPSW downloaded + SHA-256 verified in WSL
+`~/ipsw-20H392/` (OS 087-86698-044.dmg 4.73 GB, SystemOS 087-86593-047.dmg
+2.74 GB, AppOS 087-86715-047.dmg); d22ap.adt in research/ipsw-x/ (gitignored);
+apfs-fuse built from sgan81/apfs-fuse 66b86bd with
+`-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-include cstdint"`,
+linked into ~/.local/bin.
+
 **Phase 3 inputs from the live FDT:** GICD 0x17100000 (+0x10000), GICR
 0x17180000 (+0x200000); arch timer PPIs 13/14/11/12 -> **virtual timer INTID
 27** (sweet: 19), NS physical 30; CPUs MPIDR 0x000..0x700 (Aff1 = core, as

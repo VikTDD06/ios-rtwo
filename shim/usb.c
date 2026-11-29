@@ -80,12 +80,16 @@ static volatile uint8_t cmd_buf[BULK_MPS] __attribute__((aligned(64)));
 static volatile uint8_t resp_buf[64] __attribute__((aligned(64)));
 /*
  * Download area: the 9 GiB of RAM from 0x8_c0000000 has no reserved-memory
- * in the live FDT (2026-11-28); use the 6 GiB bank at 0x9_80000000.
+ * in the live FDT (2026-11-28). A download ends at the top of that run, so
+ * the loader's copy down to 0x8_c0000000 (kernel + RAM disk) cannot reach
+ * it for any size fastboot can send (< 4 GiB: the lowest start is
+ * 0xa_00010000, the highest copy end ~0x9_c3000000).
  * shortcut: fixed for this phone; read /memory and /reserved-memory at
  * runtime before running on another device or firmware.
  */
-#define DL_BASE		0x980000000UL
-#define DL_MAX		0xf0000000U	/* fastboot sizes are 32-bit hex */
+#define DL_END		0xb00000000UL
+#define DL_MAX		0xffff0000U	/* fastboot sizes are 32-bit hex */
+#define DL_ADDR(len)	((DL_END - (len)) & ~0xffffUL)
 
 static struct {
 	uint32_t evt_pos;
@@ -95,6 +99,7 @@ static struct {
 	uint32_t rsc[4];
 	uint64_t staged, dtb;
 	uint32_t staged_len;
+	int staged_dl;		/* staged = a download, not the FDT */
 	uint64_t idle_until;	/* no command by then: give up and reboot */
 } u;
 
@@ -507,10 +512,12 @@ static int fastboot_cmd(const char *c)
 			return 0;
 		}
 		hex32(hex, len);
-		if (!reply("DATA", hex) || !transfer(0, DL_BASE, len))
+		u.staged_dl = 0;	/* a failed transfer leaves nothing bootable */
+		if (!reply("DATA", hex) || !transfer(0, DL_ADDR(len), len))
 			return 0;
-		u.staged = DL_BASE;
+		u.staged = DL_ADDR(len);
 		u.staged_len = len;
+		u.staged_dl = 1;
 		con_hex2("STAGED", "len=", len, 0, 0);
 		reply("OKAY", "");
 	} else if (eq(c, "upload")) {
@@ -519,6 +526,7 @@ static int fastboot_cmd(const char *c)
 			reply("OKAY", "");
 	} else if (eq(c, "oem fdt")) {
 		u.staged = u.dtb;
+		u.staged_dl = 0;
 		u.staged_len = be32(u.dtb + 4);		/* FDT header totalsize */
 		con_hex2("FDT", "len=", u.staged_len, 0, 0);
 		reply("OKAY", "");
@@ -526,7 +534,7 @@ static int fastboot_cmd(const char *c)
 		reply("OKAY", "");	/* this ABL ignores the bootloader reason: Android boots */
 		return USB_REBOOT;
 	} else if (eq(c, "oem boot")) {
-		if (u.staged != DL_BASE || !u.staged_len) {
+		if (!u.staged_dl || !u.staged_len) {
 			reply("FAIL", "stage a payload first");
 			return 0;
 		}
