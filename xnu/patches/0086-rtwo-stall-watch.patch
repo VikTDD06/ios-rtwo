@@ -1,9 +1,9 @@
 diff --git a/osfmk/arm64/rtwo_watch.c b/osfmk/arm64/rtwo_watch.c
 new file mode 100644
-index 0000000..bec75e2
+index 0000000..106866c
 --- /dev/null
 +++ b/osfmk/arm64/rtwo_watch.c
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,152 @@
 +/*
 + * rtwo stall finder (patch 0086). On the Edge 40 Pro XNU goes quiet after
 + * "SWEET FB: AppleCLCD" although timer IRQs keep arriving (0085 heartbeat,
@@ -20,11 +20,10 @@ index 0000000..bec75e2
 +
 +#if defined(SWEET)
 +#include <kern/startup.h>
-+#include <kern/thread.h>
++#include <kern/thread.h>	/* also struct thread_kernel_state, via arm/thread.h (its header has no working guard) */
 +#include <kern/processor.h>
 +#include <kern/sched.h>
 +#include <kern/sched_prim.h>
-+#include <kern/thread_kernel_state.h>
 +#include <kern/clock.h>
 +#include <kern/locks.h>
 +#include <mach/vm_param.h>
