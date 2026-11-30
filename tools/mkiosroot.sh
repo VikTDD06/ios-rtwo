@@ -20,7 +20,9 @@ set -euo pipefail
 
 [[ $# -ge 4 ]] || { sed -n '2,12p' "$0"; exit 2; }
 os=$(realpath "$1") sysos=$(realpath "$2") appos=$(realpath "$3") out=$4 size=${5:-16G}
-[[ ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
+# rtwo: RTWO_RESUME=1 finishes an image whose copy and links are done (from the logd step).
+resume=${RTWO_RESUME:-}
+[[ -n $resume || ! -e $out ]] || { echo "refusing to overwrite $out" >&2; exit 1; }
 
 # Pre-flight tool check
 missing_tools=()
@@ -67,22 +69,32 @@ apfs_mount() {
 	sudo "$(command -v apfs-fuse)" "$work/$2.dmg" "$work/$2"
 	mounts+=("$work/$2")
 }
+if [[ -z $resume ]]; then
 apfs_mount "$os" os
 apfs_mount "$sysos" sysos
 apfs_mount "$appos" appos
 
 truncate -s "$size" "$out"
 mkfs.hfsplus -s -J -v iOSRoot "$out"
+fi
 mkdir "$work/root"
 sudo mount -t hfsplus -o loop,force "$out" "$work/root"
 mounts=("$work/root" "${mounts[@]}")
 
+if [[ -z $resume ]]; then
 copy() {
 	echo "copying $1 -> ${2#"$work/root"}"
 	sudo mkdir -p "$2"
 	sudo rsync -aH --numeric-ids "$1/" "$2/"
 }
-copy "$work/os/root" "$work/root"
+if [[ -n ${RTWO_LIST:-} ]]; then
+	# rtwo (RAM root): only the files of `rtwo-trim.py list`, .loctable English-only.
+	echo "copying trimmed os -> /"
+	sudo rsync -aH --numeric-ids --from0 --files-from="$RTWO_LIST" "$work/os/root/" "$work/root/"
+	sudo python3 "$(dirname "$(realpath "$0")")/rtwo-trim.py" loctable "$work/os/root" "$work/root" "$RTWO_LOCLIST"
+else
+	copy "$work/os/root" "$work/root"
+fi
 copy "$work/sysos/root" "$work/root/private/preboot/Cryptexes/OS"
 copy "$work/appos/root" "$work/root/private/preboot/Cryptexes/App"
 
@@ -110,26 +122,32 @@ for c in OS App; do
 	done
 done
 
+fi
+
+# Ubuntu 25.10+ ships uutils install, which rejects numeric IDs without an account (272).
+install=$(command -v gnuinstall || command -v install)
+
 # logd's log stores, normally made at restore: it checks owner _logd (272)
 # and mode, plus a .migrated marker, else asks a helper and crashes
 # ("BUG IN LIBTRACE: Failed to migrate directory").
 db="$work/root/private/var/db"
-sudo install -d -o 272 -g 272 -m 0751 "$db/diagnostics"
-sudo install -d -o 272 -g 272 -m 0755 "$db/uuidtext" "$db/diagnostics/timesync"
+sudo "$install" -d -o 272 -g 272 -m 0751 "$db/diagnostics"
+sudo "$install" -d -o 272 -g 272 -m 0755 "$db/uuidtext" "$db/diagnostics/timesync"
 for d in diagnostics uuidtext diagnostics/timesync; do
-	sudo install -o 272 -g 272 -m 0644 /dev/null "$db/$d/.migrated"
+	sudo "$install" -o 272 -g 272 -m 0644 /dev/null "$db/$d/.migrated"
 done
 
 # System keybag for the built-in AppleKeyStore (no passcode).
-sudo install -d -m 0700 -o 0 -g 0 "$work/root/private/var/keybags"
+sudo "$install" -d -m 0700 -o 0 -g 0 "$work/root/private/var/keybags"
 printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	'<plist version="1.0"><dict><key>KeyBagKeys</key><data>U1dFRVQ=</data></dict></plist>' |
-	sudo install -m 0600 -o 0 -g 0 /dev/stdin "$work/root/private/var/keybags/systembag.kb"
+	sudo "$install" -m 0600 -o 0 -g 0 /dev/stdin "$work/root/private/var/keybags/systembag.kb"
 
 df -h "$work/root"
 sudo umount "$work/root"
 # Linux hfsplus decomposes some non-ASCII names (localized Shortcuts examples)
 # differently from Apple's tables; let fsck_hfs rewrite them, then verify.
 fsck.hfsplus -f -y "$out" | grep -v 'Illegal name' || true
-fsck.hfsplus -f -n "$out"
+# rtwo: Linux hfsplus can leave a "minor repair" in the volume header; repair it.
+fsck.hfsplus -f -n "$out" || fsck.hfsplus -f -y "$out"

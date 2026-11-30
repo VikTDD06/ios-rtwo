@@ -80,15 +80,17 @@ static volatile uint8_t cmd_buf[BULK_MPS] __attribute__((aligned(64)));
 static volatile uint8_t resp_buf[64] __attribute__((aligned(64)));
 /*
  * Download area: the 9 GiB of RAM from 0x8_c0000000 has no reserved-memory
- * in the live FDT (2026-11-28). A download ends at the top of that run, so
- * the loader's copy down to 0x8_c0000000 (kernel + RAM disk) cannot reach
- * it for any size fastboot can send (< 4 GiB: the lowest start is
- * 0xa_00010000, the highest copy end ~0x9_c3000000).
+ * in the live FDT (2026-11-28). A download ends at the top of that run; the
+ * loader copies it down towards 0x8_c0000000, forwards, which is safe even
+ * when the two overlap (it checks dst <= src). Fastboot sizes are 32-bit, so
+ * an image over 4 GiB comes as `oem reserve <hex size>` + several downloads
+ * that are appended (each but the last a multiple of 512 bytes).
  * shortcut: fixed for this phone; read /memory and /reserved-memory at
  * runtime before running on another device or firmware.
  */
 #define DL_END		0xb00000000UL
 #define DL_MAX		0xffff0000U	/* fastboot sizes are 32-bit hex */
+#define RESERVE_MAX	0x200000000UL	/* 8 GiB: leaves the kernel room below */
 #define DL_ADDR(len)	((DL_END - (len)) & ~0xffffUL)
 
 static struct {
@@ -98,8 +100,9 @@ static struct {
 	int done[4], active[4];
 	uint32_t rsc[4];
 	uint64_t staged, dtb;
-	uint32_t staged_len;
+	uint64_t staged_len;
 	int staged_dl;		/* staged = a download, not the FDT */
+	uint64_t rsv_len, rsv_got;	/* oem reserve in progress if rsv_len */
 	uint64_t idle_until;	/* no command by then: give up and reboot */
 } u;
 
@@ -163,9 +166,12 @@ static void start(unsigned ep, uint64_t buf, uint32_t len, uint32_t ctl)
 	t[2] = len;
 	t[3] = ctl | TRB_HWO | TRB_LST | TRB_ISP_IMI | TRB_IOC;
 	u.done[ep] = 0;
-	if (epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(ta >> 32), (uint32_t)ta, 0) == 0) {
+	int err = epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(ta >> 32), (uint32_t)ta, 0);
+	if (err == 0) {
 		u.active[ep] = 1;
 		u.rsc[ep] = (rd(DEPCMD(ep)) >> 16) & 0x7f;	/* XferRscIdx, for EndTransfer */
+	} else {
+		con_hex2("USB", "start failed ep=", ep, "err=", (uint32_t)err);
 	}
 }
 
@@ -259,6 +265,12 @@ static void ep0_request(void)
 	uint32_t n = 0;
 	int ok = 1;
 
+	/*
+	 * A new SETUP ends whatever the host abandoned (Linux dwc3 does the same):
+	 * a data stage left armed on ep 1 made every later StartTransfer there
+	 * fail, so no descriptor reached the host again after the first miss.
+	 */
+	end_xfer(1);
 	u.ep0_in = (type & 0x80) != 0;
 	if (type & 0x60) {			/* class/vendor: none */
 		ok = 0;
@@ -291,22 +303,26 @@ static void ep0_request(void)
 	} else {
 		ok = 0;
 	}
-	if (u.configured || !ok)	/* debug: what the host asks once enumerated */
-		con_hex2(ok ? "SETUP" : "STALL", "rq=", (uint32_t)type << 8 | req,
-			 "v=", (uint32_t)value << 16 | length);
 	if (!ok) {
 		ep0_stall();
-		return;
-	}
-	if (length == 0) {
+	} else if (length == 0) {
 		u.ep0_state = EP0_WAIT_STATUS2;	/* status stage on XferNotReady */
-		return;
+	} else {
+		u.ep0_state = EP0_DATA;
+		if (u.ep0_in)
+			start(1, (uintptr_t)ep0_buf, n < length ? n : length, TRBCTL_DATA);
+		else
+			start(0, (uintptr_t)ep0_buf, 64, TRBCTL_DATA);	/* OUT data is not used */
 	}
-	u.ep0_state = EP0_DATA;
-	if (u.ep0_in)
-		start(1, (uintptr_t)ep0_buf, n < length ? n : length, TRBCTL_DATA);
-	else
-		start(0, (uintptr_t)ep0_buf, 64, TRBCTL_DATA);	/* OUT data is not used */
+	/*
+	 * Debug: what the host asks once enumerated. Only after the data stage is
+	 * armed: drawing (a full-screen clear on wrap, uncached) delayed it, and
+	 * Windows fastboot's serial-number read then failed after 5 s on every
+	 * command ("????????????", 2026-11-29 photo 23:12).
+	 */
+	if (u.configured || !ok)
+		con_hex2(ok ? "SETUP" : "STALL", "rq=", (uint32_t)type << 8 | req,
+			 "v=", (uint32_t)value << 16 | length);
 }
 
 static void handle_event(uint32_t ev)
@@ -424,7 +440,12 @@ static int reply(const char *status, const char *arg)
 		resp_buf[n++] = (uint8_t)*status++;
 	while (arg && *arg && n < sizeof(resp_buf))
 		resp_buf[n++] = (uint8_t)*arg++;
-	return bulk_send((uintptr_t)resp_buf, n, 2000);	/* clients read the reply at once */
+	/*
+	 * Clients read the reply at once; the limit only frees the shim from a
+	 * killed client. 2 s was too short on a busy PC: Windows fastboot missed
+	 * it twice while staging 1 GiB parts (2026-11-29 22:39 and 22:59).
+	 */
+	return bulk_send((uintptr_t)resp_buf, n, 10000);
 }
 
 static void hex32(char *out, uint32_t v)	/* 8 digits + NUL */
@@ -434,9 +455,16 @@ static void hex32(char *out, uint32_t v)	/* 8 digits + NUL */
 	out[8] = 0;
 }
 
-static uint32_t parse_hex(const char *s)
+static void hex64(char *out, uint64_t v)	/* 16 digits + NUL */
 {
-	uint32_t v = 0;
+	for (int i = 15; i >= 0; i--, v >>= 4)
+		out[i] = "0123456789abcdef"[v & 0xf];
+	out[16] = 0;
+}
+
+static uint64_t parse_hex(const char *s)
+{
+	uint64_t v = 0;
 
 	for (; *s; s++) {
 		char c = *s;
@@ -503,30 +531,69 @@ static int fastboot_cmd(const char *c)
 		else if (eq(arg, "max-download-size")) {
 			hex32(hex, DL_MAX);
 			reply("OKAY0x", hex);
+		} else if (eq(arg, "reserve")) {	/* "<got>/<total>": where a resent part must start */
+			char r[34];
+			hex64(r, u.rsv_len ? u.rsv_got : u.staged_dl ? u.staged_len : 0);
+			r[16] = '/';
+			hex64(r + 17, u.rsv_len ? u.rsv_len : u.staged_dl ? u.staged_len : 0);
+			reply("OKAY", r);
 		} else
 			reply("FAIL", "unknown variable");
 	} else if ((arg = after(c, "download:"))) {
-		uint32_t len = parse_hex(arg);
+		uint64_t len = parse_hex(arg);
 		if (len > DL_MAX) {
 			reply("FAIL", "too large");
 			return 0;
 		}
-		hex32(hex, len);
-		u.staged_dl = 0;	/* a failed transfer leaves nothing bootable */
-		if (!reply("DATA", hex) || !transfer(0, DL_ADDR(len), len))
+		if (u.rsv_len && ((u.rsv_got & 0x1ff) || len > u.rsv_len - u.rsv_got)) {
+			reply("FAIL", "part does not fit the reservation");
 			return 0;
-		u.staged = DL_ADDR(len);
-		u.staged_len = len;
-		u.staged_dl = 1;
-		con_hex2("STAGED", "len=", len, 0, 0);
+		}
+		uint64_t at = u.rsv_len ? u.staged + u.rsv_got : DL_ADDR(len);
+		hex32(hex, (uint32_t)len);
+		u.staged_dl = 0;	/* a failed transfer leaves nothing bootable */
+		if (!reply("DATA", hex) || !transfer(0, at, (uint32_t)len))
+			return 0;
+		if (u.rsv_len) {
+			u.rsv_got += len;
+			con_hex2("PART", "got MiB=", (uint32_t)(u.rsv_got >> 20), "of=", (uint32_t)(u.rsv_len >> 20));
+			if (u.rsv_got == u.rsv_len) {
+				u.staged_len = u.rsv_len;
+				u.staged_dl = 1;
+				u.rsv_len = 0;
+			}
+		} else {
+			u.staged = at;
+			u.staged_len = len;
+			u.staged_dl = 1;
+			con_hex2("STAGED", "len=", (uint32_t)len, 0, 0);
+		}
+		reply("OKAY", "");
+	} else if ((arg = after(c, "oem reserve "))) {
+		uint64_t total = parse_hex(arg);
+		if (!total || total > RESERVE_MAX) {
+			reply("FAIL", "bad size");
+			return 0;
+		}
+		u.rsv_len = total;
+		u.rsv_got = 0;
+		u.staged = DL_ADDR(total);
+		u.staged_len = 0;
+		u.staged_dl = 0;
+		con_hex2("RESERVE", "at>>12=", (uint32_t)(u.staged >> 12), "MiB=", (uint32_t)(total >> 20));
 		reply("OKAY", "");
 	} else if (eq(c, "upload")) {
-		hex32(hex, u.staged_len);
-		if (reply("DATA", hex) && transfer(1, u.staged, u.staged_len))
+		if (u.staged_len > DL_MAX) {
+			reply("FAIL", "too large to upload");
+			return 0;
+		}
+		hex32(hex, (uint32_t)u.staged_len);
+		if (reply("DATA", hex) && transfer(1, u.staged, (uint32_t)u.staged_len))
 			reply("OKAY", "");
 	} else if (eq(c, "oem fdt")) {
 		u.staged = u.dtb;
 		u.staged_dl = 0;
+		u.rsv_len = 0;
 		u.staged_len = be32(u.dtb + 4);		/* FDT header totalsize */
 		con_hex2("FDT", "len=", u.staged_len, 0, 0);
 		reply("OKAY", "");

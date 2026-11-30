@@ -49,14 +49,29 @@ _Static_assert(__builtin_offsetof(struct boot_args, Video) == 40, "boot_args lay
 _Static_assert(__builtin_offsetof(struct boot_args, CommandLine) == 108, "boot_args layout");
 _Static_assert(sizeof(struct boot_args) == 736, "boot_args layout");
 
-/* MMU off: everything is Device memory, so copy in aligned 8-byte words. */
+/*
+ * MMU off: everything is Device memory, so only aligned 8-byte registers;
+ * ldp/stp move 32 bytes a round (a RAM disk is GBs). Copies forwards, so it
+ * is also correct for overlapping ranges with dst <= src.
+ */
 static void copy64(uintptr_t dst, uintptr_t src, uint64_t n)
 {
-	volatile uint64_t *d = (volatile uint64_t *)dst;
-	volatile const uint64_t *s = (volatile const uint64_t *)src;
-	for (uint64_t i = 0; i < (n + 7) / 8; i++)
-		d[i] = s[i];
+	for (n = (n + 7) & ~7UL; n >= 32; n -= 32, src += 32, dst += 32) {
+		uint64_t a, b, c, d;
+		__asm__ volatile("ldp %0, %1, [%4]\n\tldp %2, %3, [%4, #16]"
+				 : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d) : "r"(src) : "memory");
+		__asm__ volatile("stp %0, %1, [%4]\n\tstp %2, %3, [%4, #16]"
+				 :: "r"(a), "r"(b), "r"(c), "r"(d), "r"(dst) : "memory");
+	}
+	for (; n; n -= 8, src += 8, dst += 8)
+		*(volatile uint64_t *)dst = *(volatile const uint64_t *)src;
 }
+
+#define COPY_STEP	(512UL << 20)	/* progress line for big segments */
+
+/* Header + segment table and ADT, kept aside: the segment copy may overwrite the payload. */
+static uint64_t hdr_copy[(0x2a8 + 64 * 32) / 8];
+static uint64_t adt_copy[0x10000 / 8];	/* rtwo.adt is ~10 KB */
 
 static void zero64(uintptr_t dst, uint64_t n)
 {
@@ -100,17 +115,37 @@ const char *loader_boot_payload(uintptr_t payload, uint64_t len)
 
 	/* What this writes: kernel (+ any ramdisk segment), then ADT and boot_args. */
 	uint64_t dst_end = p->kernel_end + pa_of_va_base + p->adt_size + 2 * PAGE_16K;
-	if (payload < dst_end && payload + len > p->phys_base)
-		return "payload overlaps kernel memory";
 	if (dst_end > p->phys_base + p->mem_size)
 		return "kernel does not fit its RAM";
+	/*
+	 * The payload sits above, possibly overlapping a big RAM disk's target.
+	 * Forward copies are safe if every segment moves down (dst <= src) and
+	 * none reaches the source of the next one.
+	 */
+	for (uint32_t i = 0; i < p->nsegs; i++) {
+		const struct payload_seg *s = &p->segs[i];
+		uint64_t dst = s->vmaddr + pa_of_va_base;
+		if (dst < p->phys_base || dst > payload + s->file_off || dst + s->vmsize > dst_end)
+			return "segment does not move down into kernel memory";
+		if (i + 1 < p->nsegs && (s[1].file_off < s->file_off + s->file_size ||
+					 dst + s->vmsize > payload + s[1].file_off))
+			return "segment would overwrite the next one";
+	}
+	if (p->adt_size > sizeof(adt_copy))
+		return "ADT too large";
+	copy64((uintptr_t)hdr_copy, payload, sizeof(*p) + p->nsegs * sizeof(p->segs[0]));
+	copy64((uintptr_t)adt_copy, payload + p->adt_off, p->adt_size);
+	p = (const struct payload *)hdr_copy;	/* the payload may be overwritten from here */
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
-		uintptr_t dst = s->vmaddr + pa_of_va_base;
-		if (s->file_size >> 26)	/* a RAM disk: uncached copy, can take a while */
-			con_hex2("COPY", "MiB=", s->file_size >> 20, "to=", dst);
-		copy64(dst, payload + s->file_off, s->file_size);
+		uintptr_t dst = s->vmaddr + pa_of_va_base, src = payload + s->file_off;
+		for (uint64_t done = 0; done < s->file_size; done += COPY_STEP) {
+			uint64_t left = s->file_size - done;
+			if (s->file_size > COPY_STEP)	/* a RAM disk: uncached, takes a while */
+				con_hex2("COPY", "MiB=", done >> 20, "of=", s->file_size >> 20);
+			copy64(dst + done, src + done, left < COPY_STEP ? left : COPY_STEP);
+		}
 		if (s->vmsize > s->file_size)
 			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));
 	}
@@ -118,7 +153,7 @@ const char *loader_boot_payload(uintptr_t payload, uint64_t len)
 
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
-	copy64(adt_pa, payload + p->adt_off, p->adt_size);
+	copy64(adt_pa, (uintptr_t)adt_copy, p->adt_size);
 	uintptr_t ba_pa = (adt_pa + p->adt_size + PAGE_16K - 1) & ~(PAGE_16K - 1);
 	uintptr_t top = ba_pa + PAGE_16K;
 

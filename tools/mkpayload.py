@@ -181,6 +181,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     out += adt_blob
     out += b'\0' * (-len(out) & 0xf)
     if rd_seg:  # last in the file, written by __main__ from len(out) on
+        out += b'\0' * (-len(out) & 0xffff)  # so --head-only + image parts append on 512 B
         seg_table.append((rd_seg[0], rd_seg[1], len(out), rd_seg[2]))
 
     struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(seg_table))
@@ -202,16 +203,21 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--head-only', action='store_true',
+                    help='leave the ramdisk out of OUT; rtwo-send.sh streams it after OUT')
     a = ap.parse_args()
     blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    if a.head_only:
+        assert a.ramdisk and os.path.getsize(a.ramdisk) % 16 == 0
+        info['head_size'] = len(blob)
     with open(a.out, 'wb') as f:
         f.write(blob)
-        if a.ramdisk:  # the last segment starts at len(blob)
+        if a.ramdisk and not a.head_only:  # the last segment starts at len(blob)
             with open(a.ramdisk, 'rb') as r:
                 while chunk := r.read(64 << 20):
                     f.write(chunk)
             f.write(b'\0' * (-f.tell() & 0xf))
-        assert f.tell() == info['size'], (f.tell(), info['size'])
+        assert f.tell() == (len(blob) if a.head_only else info['size']), (f.tell(), info['size'])
     for k, v in info.items():
         if k != 'segs':
             print(f'{k}: {v}')
