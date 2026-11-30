@@ -1,0 +1,51 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index c9b45ee..92bd749 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -25,6 +25,17 @@ SECURITY_READ_ONLY_LATE(uint32_t) sweet_vtimer_intid = SWEET_VTIMER_INTID;
+ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
++/*
++ * rtwo (0098): distance between redistributors. SM8550's are GICv4 frames
++ * 0x40000 apart (live DT redistributor-stride = <0 0x40000>, GICR region
++ * 0x200000), sweet's and QEMU's GICv3 frames GICR_PE_SIZE apart; every ADT
++ * sizes the GICR region for 8 cores. With 0x20000 the second core read
++ * 0x171a0000 (core 0's VLPI frame) and Gunyah answered with "Undefined
++ * kernel instruction" at pe_init_fiq (2026-11-30 21:04, cpus=8).
++ * shortcut: region / 8, read redistributor-stride from the ADT if a board
++ * ever has another core count.
++ */
++static vm_offset_t gicr_stride = GICR_PE_SIZE;
+ 
+ /*
+  * rtwo (0096): Gunyah emulates the GIC from the abort syndrome, which only
+@@ -74,7 +85,7 @@ find_gicr_pe_base()
+ 	 * at pe_init_fiq, cpu 1, 2026-11-30 02:28). Try that frame first.
+ 	 */
+ 	{
+-		vm_offset_t gicr_pe_base = gicr_base + ((phys_id >> 8) & 0xff) * GICR_PE_SIZE;
++		vm_offset_t gicr_pe_base = gicr_base + ((phys_id >> 8) & 0xff) * gicr_stride;
+ 		if (gicr_pe_base + GICR_PE_SIZE <= gicr_base + gicr_size) {
+ 			uint64_t typer = gicr_read64(GICR_TYPER);
+ 			uint32_t aff = (uint32_t)(typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+@@ -86,7 +97,7 @@ find_gicr_pe_base()
+ 		}
+ 	}
+ 
+-	for (vm_offset_t offset = 0; offset < gicr_size; offset += GICR_PE_SIZE) {
++	for (vm_offset_t offset = 0; offset < gicr_size; offset += gicr_stride) {
+ 		vm_offset_t gicr_pe_base = gicr_base + offset;
+ 		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
+ 		uint32_t aff_value = (uint32_t) (gicr_typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+@@ -171,6 +182,10 @@ pe_init_fiq()
+ 		}
+ 
+ 		gicr_size = gicr_size_prop;
++		if (gicr_size / 8 > gicr_stride) {
++			gicr_stride = gicr_size / 8;
++		}
++		kprintf("RTWO GIC: GICR %#lx bytes, frames %#lx apart\n", gicr_size, gicr_stride);
+ 	}
+ 
+ 	// Find the redistributor for this processor
