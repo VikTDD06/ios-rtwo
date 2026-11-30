@@ -1,0 +1,30 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 6089db9..73fed7e 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -56,6 +56,25 @@ find_gicr_pe_base()
+ 	// We only care about aff1 and aff0
+ 	uint32_t phys_id = __builtin_arm_rsr64("MPIDR_EL1") & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+ 
++	/*
++	 * rtwo (0094): Gunyah's vGIC lays the redistributors out by vCPU = Aff1
++	 * and faults reads of a powered-off vCPU's frame, so a secondary core
++	 * walking from frame 0 died in this loop ("Undefined kernel instruction"
++	 * at pe_init_fiq, cpu 1, 2026-11-30 02:28). Try that frame first.
++	 */
++	{
++		vm_offset_t gicr_pe_base = gicr_base + ((phys_id >> 8) & 0xff) * GICR_PE_SIZE;
++		if (gicr_pe_base + GICR_PE_SIZE <= gicr_base + gicr_size) {
++			uint64_t typer = gicr_read64(GICR_TYPER);
++			uint32_t aff = (uint32_t)(typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
++			if (aff == phys_id) {
++				return gicr_pe_base;
++			}
++			kprintf("RTWO GIC: core %#x frame %#lx typer %#llx: no match, walking\n",
++			    phys_id, gicr_pe_base - gicr_base, typer);
++		}
++	}
++
+ 	for (vm_offset_t offset = 0; offset < gicr_size; offset += GICR_PE_SIZE) {
+ 		vm_offset_t gicr_pe_base = gicr_base + offset;
+ 		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
