@@ -1,0 +1,159 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/rtwo_keys.c			standard
+ bsd/dev/rtwo_touch.c			standard
+ bsd/dev/rtwo_genispi.c			standard
+ bsd/dev/rtwo_rpmh.c			standard
++bsd/dev/rtwo_cpufreq.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/rtwo_cpufreq.c b/bsd/dev/rtwo_cpufreq.c
+new file mode 100644
+index 0000000..823df2e
+--- /dev/null
++++ b/bsd/dev/rtwo_cpufreq.c
+@@ -0,0 +1,142 @@
++/*
++ * rtwo (patch 0100): CPU frequency and temperature report, read only.
++ *
++ * Live DT: qcom,cpufreq-epss at 0x17d91000/0x17d92000/0x17d93000 (frequency
++ * domains 0 = cpu0-2 A510, 1 = cpu3-6, 2 = cpu7 X3). Layout from Linux
++ * qcom-cpufreq-hw.c epss_soc_data: enable +0x0 (bit 0), domain state +0x20
++ * (L value 7:0, times 19.2 MHz), DCVS control +0xb0, frequency LUT +0x100
++ * (4-byte rows: L value 7:0, core count 18:16, source 31:30; source 0 is
++ * the alternate clock), voltage LUT +0x200 (mV 11:0), perf-state request
++ * +0x320. TSENS v2 (Linux tsens-v2.c): sensor n status at TM +0xa0 + 4n,
++ * temperature 11:0 signed in 0.1 C, valid bit 21; tsens0 TM 0xc222000
++ * sensors 5-15 = cpu-1-x (cores 3-7), tsens1 TM 0xc223000 sensors 1-3 =
++ * cpu-0-x (cores 0-2). Nothing is written here: this logs the table and
++ * what ABL left, then every 60 s the frequencies and the hottest CPU
++ * sensor, so a later patch can raise the clocks with numbers in hand.
++ * Boot-arg rtwofreq=0 disables it.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++#define EPSS_PA(d)      (0x17d91000u + 0x1000u * (d))
++#define EPSS_ENABLE     0x000
++#define EPSS_STATE      0x020
++#define EPSS_DCVS       0x0b0
++#define EPSS_LUT        0x100
++#define EPSS_VOLT       0x200
++#define EPSS_PERF       0x320
++#define EPSS_ROWS       40              /* LUT_MAX_ENTRIES */
++#define XO_KHZ          19200
++#define TSENS0_TM_PA    0x0c222000u
++#define TSENS1_TM_PA    0x0c223000u
++#define TSENS_STATUS(n) (0xa0u + 4u * (n))
++
++static vm_offset_t epss[3], tm0, tm1;
++static int freq_sleep_chan;
++
++static uint32_t
++rd32(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++/* 0.1 C, or -1000 when the sensor has no valid reading. */
++static int
++tsens_read(vm_offset_t tm, unsigned n)
++{
++	uint32_t s = rd32(tm, TSENS_STATUS(n));
++	if (!(s & (1u << 21))) {
++		return -1000;
++	}
++	return (int)((int32_t)(s << 20) >> 20);
++}
++
++static void
++report(void)
++{
++	unsigned mhz[3];
++	for (unsigned d = 0; d < 3; d++) {
++		mhz[d] = (rd32(epss[d], EPSS_STATE) & 0xff) * XO_KHZ / 1000;
++	}
++	int hot = -1000, hot_n = -1;
++	for (unsigned n = 5; n <= 15; n++) {
++		int t = tsens_read(tm0, n);
++		if (t > hot) {
++			hot = t;
++			hot_n = (int)n;
++		}
++	}
++	int little = -1000;
++	for (unsigned n = 1; n <= 3; n++) {
++		int t = tsens_read(tm1, n);
++		little = t > little ? t : little;
++	}
++	printf("RTWO FREQ: %u/%u/%u MHz, perf %u/%u/%u, hottest big-core sensor %d (%d.%d C), little %d.%d C\n",
++	    mhz[0], mhz[1], mhz[2],
++	    rd32(epss[0], EPSS_PERF), rd32(epss[1], EPSS_PERF), rd32(epss[2], EPSS_PERF),
++	    hot_n, hot / 10, (hot < 0 ? -hot : hot) % 10, little / 10, (little < 0 ? -little : little) % 10);
++}
++
++static void
++freq_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		report();
++		uint64_t deadline;
++		clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
++		(void)assert_wait_deadline(&freq_sleep_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++rtwo_cpufreq_start(void)
++{
++	uint32_t enabled = 1;
++	thread_t thread;
++
++	PE_parse_boot_argn("rtwofreq", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	for (unsigned d = 0; d < 3; d++) {
++		epss[d] = ml_io_map(EPSS_PA(d), 0x1000);
++	}
++	tm0 = ml_io_map(TSENS0_TM_PA, 0x1000);
++	tm1 = ml_io_map(TSENS1_TM_PA, 0x1000);
++	if (!epss[0] || !epss[1] || !epss[2] || !tm0 || !tm1) {
++		printf("RTWO FREQ: MMIO mapping failed\n");
++		return;
++	}
++	for (unsigned d = 0; d < 3; d++) {
++		printf("RTWO FREQ: domain %u enable %#x state %#x dcvs %#x perf %u\n", d,
++		    rd32(epss[d], EPSS_ENABLE), rd32(epss[d], EPSS_STATE), rd32(epss[d], EPSS_DCVS),
++		    rd32(epss[d], EPSS_PERF));
++		uint32_t prev = 0;
++		for (unsigned i = 0; i < EPSS_ROWS; i++) {
++			uint32_t row = rd32(epss[d], EPSS_LUT + 4 * i);
++			uint32_t mhz = (row >> 30) ? (row & 0xff) * XO_KHZ / 1000 : 0;
++			if (i && row == prev) {
++				break;  /* the table ends by repeating its last row */
++			}
++			printf("RTWO FREQ: domain %u lut %u: %u MHz (row %#x) %u mV\n", d, i, mhz, row,
++			    rd32(epss[d], EPSS_VOLT + 4 * i) & 0xfff);
++			prev = row;
++		}
++	}
++	if (kernel_thread_start(freq_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, rtwo_cpufreq_start);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
