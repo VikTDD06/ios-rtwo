@@ -1,0 +1,41 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 73fed7e..c9b45ee 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -26,22 +26,33 @@ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
+ 
++/*
++ * rtwo (0096): Gunyah emulates the GIC from the abort syndrome, which only
++ * describes single loads/stores without writeback. After 0094 reshaped this
++ * file the compiler wrote GICR_IGROUPR0 with "str w9, [x8, #0x80]!" and the
++ * boot core took a synchronous external abort (esr 0x96000010, 2026-11-30
++ * 20:20). One plain instruction per access, whatever the compiler prefers.
++ */
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+ {
+-	return *((volatile uint32_t *) addr);
++	uint32_t v;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
++	return v;
+ }
+ 
+ static uint64_t
+ _gic_read64(vm_offset_t addr)
+ {
+-	return *((volatile uint64_t *) addr);
++	uint64_t v;
++	__asm__ volatile ("ldr %0, [%1]" : "=r"(v) : "r"(addr) : "memory");
++	return v;
+ }
+ 
+ static void
+ _gic_write32(vm_offset_t addr, uint32_t value)
+ {
+-	*((volatile uint32_t *) addr) = value;
++	__asm__ volatile ("str %w0, [%1]" : : "r"(value), "r"(addr) : "memory");
+ }
+ 
+ #define gicd_read32(offset) (_gic_read32(gicd_base + (offset)))
