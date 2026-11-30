@@ -1,6 +1,51 @@
 # iOS 16 on rtwo (Motorola Edge 40 Pro, SM8550) - working notes
 
-## rtwo handoff (2026-11-27, latest)
+## >>> PAUSED 2026-11-30 17:15 - read this first <<<
+
+**Works on the phone:** iOS 16.7.16 from a 7.4 GiB RAM root to a clean lock
+screen (~20 min on one CPU), USB console log (`tools/rtwo-log.sh`, kernel
+0090+), power/volume buttons reach iOS (0091: volume HUD seen), `fastboot
+reboot` from iOS by PSCI (0092, not yet phone-tested).
+
+**Kernel patches since the lock screen:** 0091 keys (SPMI v7 read-only,
+PMK8550 PON bit7 power / bit6 vol-, PM8550 GPIO6 vol+; both volume keys =
+Menu), 0092 USB reboot via `smc` SYSTEM_RESET (reboot_kernel panicked
+"Halt/Restart Timed Out"), 0093 touch (GT9916P on QUP1 SE4 SPI: GCC votes
+0x52008 bits 18-21,26 + XO for RCG 0x184f0, TLMM 44-47 func 1, reset 24,
+irq 25, UniXNU GeniSpi FIFO, Goodix Berlin-D protocol; supplies LDO b9/b10
+only logged, no RPMh yet), 0094 secondary cores take GICR frame = Aff1
+first, 0095 touch starts after USB is configured + 40 ms SPI timeouts.
+
+**Open results:**
+- 0093 boot (16:24): Windows got "Device Descriptor Request Failed" on every
+  15 s reconnect and iOS stayed on the Apple logo for 35+ min (lock screen
+  normally ~20 min): the touch thread (GeniSpi default ~1 s per failed
+  transfer) most likely starved the CPU. No touch log was obtained.
+- cpus=8 (0092, photo 02:28): `panic(cpu 1 ...): Undefined kernel instruction
+  pc=pe_init_fiq+0x14c instr=f86c69ad` (ldr x13,[x13,x12] = GICR_TYPER read
+  in find_gicr_pe_base) from arm_init_cpu: core 1 came up via PSCI but the
+  GICR walk read a frame Gunyah would not emulate. 0094 is the guess-fix.
+- Next build: CI 46447807941 (0094+0095) on runner `macos-15-intel` (arm64
+  runners were unavailable twice: "job was not acquired"). Boot it with
+  cpus=1 first (touch log), then cpus=8.
+
+**PC-side scripts** (copies in `dumps/pc-scripts/`, not in git; their paths
+point at the old session scratchpad): `ci-to-phone-ios.sh RUN TAG [patch]`
+(wait CI, check patch applied, download kernel, build head with
+`mkpay-ios.sh`, `to-phone-ios.sh` = `redeploy.sh` + `tools/rtwo-send.sh`).
+Boot-args in mkpay-ios.sh: `debug=0xc serial=3 cpus=1 keepsyms=1
+-enable_kprintf_spam -noprogress -v rd=md0 rootrw=1 unentitled_ios_sim_launch=1
+ignition_level=1 launchd_unsecure_cache=1 wdt=-1 wdt_test=no_user_checkin
+sweetfb_keepon=1 rtwowatch=0 sweetfb_noconsole=1`.
+
+**Uncommitted:** shim (top-of-RAM staging, `oem reserve`, `getvar reserve`,
+10 s replies, ep0 stale-transfer end), tools/mkpayload.py (streaming,
+--head-only), tools/mkiosroot.sh (RTWO_LIST / resume / gnuinstall),
+tools/rtwo-{trim.py,mkroot.sh,send.sh,log.sh}, these notes.
+Known shim bug: Windows fastboot's serial-number read (wLength 64, 20-byte
+short reply) fails after configuration, 5.5 s per fastboot command.
+
+## rtwo handoff (2026-11-27)
 
 Plan: iOS in RAM only (see AGENTS.md). Phases: 0 setup, 1 own code runs,
 2 USB fastboot in the shim, 3 XNU hardware description + RAM log, 4 iOS root
@@ -183,6 +228,54 @@ the source; mkpayload streams the ramdisk (last in the file). Booted 17:27:08,
 `still alive` as before. IPSW downloaded + SHA-256 verified in WSL
 `~/ipsw-20H392/` (OS 087-86698-044.dmg 4.73 GB, SystemOS 087-86593-047.dmg
 2.74 GB, AppOS 087-86715-047.dmg); d22ap.adt in research/ipsw-x/ (gitignored);
+**FIRST iOS ROOT IN RAM (2026-11-29 22:42:46, photo 22:47).** Image built in
+WSL by `sudo tools/rtwo-mkroot.sh` (trim list `tools/rtwo-trim.py list`, then
+`finish`: prune + sweet-root-tweaks): `~/ipsw-20H392/ios-rtwo-root.img`
+7400 MiB, 6.3 GiB used / 999 MB free. WSL has no HFS+: `hfsplus.ko` built
+from microsoft/WSL2-Linux-Kernel linux-msft-wsl-6.18.58.1 with a pahole 1.25
+stub (else struct module is 0x4c0, kernel wants 0x500), `insmod -f`. Ubuntu
+26.04 `install` is uutils (rejects uid 272): mkiosroot uses gnuinstall.
+Sent with `tools/rtwo-send.sh` (oem reserve + head + 8 x 1 GiB parts, ~40 s
+each; part 6 failed once mid-transfer, the resend fit exactly). Result: root
+mounted, panic shows `Device: D22, Hardware Model: iPhone10,3`, then
+**`Process 1 exec of /sbin/launchd failed, errno 22`**: memdev.c computed
+`mdSize << 12` in 32 bits (7.4 GiB -> 3.45 GiB, reads past it EINVAL).
+Patch 0087 (64-bit `mdBytes()`), CI 46308707592. RAM left to XNU ~1.78 GB.
+**USB CONSOLE LOG WHILE iOS RUNS (2026-11-30 01:02).** Patches 0088 (new
+`bsd/dev/rtwo_usb.c`: polled DWC3 fastboot device 22b8:2e81, serial
+RTWO-XNU; `fastboot oem log` snapshots the 4 MiB console ring of 0047,
+`get_staged` uploads it, `reboot` restarts), 0089 (boot-args
+`sweetfb_keepon=1` ignores auto-lock display-off, `rtwowatch=0` turns the
+0086 overlay off), 0090 (USB thread at priority 95 polling every 1 ms,
+reconnect + ep0 re-arm when not configured in 15 s, one cache line per TRB,
+build fixes: no kern/sched.h in bsd/, own kernel_thread_start_priority
+prototype). CI 46319097749 (94 patches). With 0088 alone Windows showed
+"Device Descriptor Request Failed" for the whole boot (also after a replug).
+0090 boot (oem boot 00:59:24): enumerated by 01:02:09, `tools/rtwo-log.sh` ->
+`dumps/rtwo-log-010210.txt` (309 KB, kernel start to launchd pid 110).
+Boot-args now: ... `sweetfb_keepon=1 rtwowatch=0 sweetfb_noconsole=1`
+(the static lock screen got overdrawn by console text: AppleCLCD copies only
+on new swaps).
+
+**🎉 MILESTONE: iOS 16 LOCK SCREEN ON THE EDGE 40 PRO, FROM RAM (2026-11-29
+~23:50, user report "homescreen lock screen").** Same boot as below (kernel
+0087, oem boot 23:27:53): about 20 min after start the lock screen appeared
+(single CPU, CPU rendering, 0086 watch rows still drawn). No touch/buttons
+(sweet's keys/touch drivers are SM7150-specific and stay off via 0083).
+Nothing written to the phone; a reboot returns Android.
+
+**MILESTONE: iOS 16 USERLAND RUNS FROM RAM ON THE EDGE 40 PRO (2026-11-29,
+oem boot 23:27:53, photo 23:32).** Kernel 0087 (CI 46308707592, 91 patches),
+`shim/out/rtwo-ios.head` + the 7400 MiB root, all 7415 MiB staged with no
+error (new resumable `tools/rtwo-send.sh`, ~30 s per GiB; loader copy ~1 min
+per 4 GiB). launchd runs: `com.apple.xpc.launchd` job logs, transparencyd,
+`SWEET AKS: transparencyd sel 0 / 17`, user/501 com.apple.CommCenter spawned
+and exiting in a loop (kpersona errors; no baseband), the Apple logo shown
+for a second (user report). IRQ samples now user-space PCs. Shim fixes for
+this: reply timeout 10 s, `getvar reserve`, end a stale ep0 IN transfer on
+SETUP. **Open shim bug:** Windows fastboot's serial read (GET_DESCRIPTOR
+string 3, wLength 64 -> 20-byte short reply) fails after configuration,
+costing 5.5 s per fastboot command ("????????????"); exact-length reads work.
 apfs-fuse built from sgan81/apfs-fuse 66b86bd with
 `-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_CXX_FLAGS="-include cstdint"`,
 linked into ~/.local/bin.
