@@ -1,0 +1,347 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/rtwo_usb.c			standard
+ bsd/dev/rtwo_keys.c			standard
+ bsd/dev/rtwo_touch.c			standard
+ bsd/dev/rtwo_genispi.c			standard
++bsd/dev/rtwo_rpmh.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/rtwo_rpmh.c b/bsd/dev/rtwo_rpmh.c
+new file mode 100644
+index 0000000..6622a8e
+--- /dev/null
++++ b/bsd/dev/rtwo_rpmh.c
+@@ -0,0 +1,293 @@
++/*
++ * rtwo (patch 0097): RPMh votes for the touchscreen supplies.
++ *
++ * sweet's sweet_rpmh.c (0062) adapted to the Edge 40 Pro: SM8550 RSC
++ * version 3 register layout (Linux rpmh-rsc.c rpmh_rsc_reg_offset_ver_3_0:
++ * per-TCS WAIT 0x20, CONTROL 0x24, STATUS 0x28, ENABLE 0x2c, per-command
++ * stride 24 with MSGID 0x34, ADDR 0x38, DATA 0x3c, STATUS 0x40), apps RSC
++ * DRV2 at 0x17a20000 with its TCS bank at +0xd00 and ACTIVE TCS 0-2 (live
++ * DT qcom,tcs-config lists ACTIVE 3 first), cmd-db at the reserved region
++ * 0x81c60000 (+0x20000, live DT "qcom,cmd-db"). The touch supplies are
++ * pm_humu_l10 = ldob10 (1.8 V) and pm_humu_l9 = ldob9 (2.96-3.008 V); the
++ * PMIC5 LDO request is voltage (mV), mode 7 (HPM), then enable, as sweet
++ * sends for its touch LDO. Same safety rules as sweet: only an idle
++ * ACTIVE TCS is used, only its interrupt is masked, every write is read
++ * back, and an uncertain transaction quarantines the driver for this boot.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++int rtwo_rpmh_vreg_enable(const char *res, unsigned mv);
++
++#define RH_RSC_PA       0x17a20000u
++#define RH_TCS_PA       0x17a20d00u
++#define RH_TCS_SIZE     0x3000u
++#define RH_DB_PA        0x81c60000u
++#define RH_DB_SIZE      0x20000u
++#define RH_DRV          2u
++#define RH_ACTIVE_N     3u
++#define RH_TCS_STRIDE   0x2a0u
++#define RH_CMD_STRIDE   24u
++#define RH_IRQ_EN       0x00u
++#define RH_IRQ_STATUS   0x04u
++#define RH_IRQ_CLEAR    0x08u
++#define RH_WAIT         0x20u
++#define RH_CONTROL      0x24u
++#define RH_STATUS       0x28u
++#define RH_ENABLE       0x2cu
++#define RH_MSGID        0x34u
++#define RH_ADDR         0x38u
++#define RH_DATA         0x3cu
++#define RH_CMD_STATUS   0x40u
++#define RH_AMC_EN       (1u << 16)
++#define RH_TRIGGER      (1u << 24)
++#define RH_ISSUED       (1u << 8)
++#define RH_COMPLETE     (1u << 16)
++#define RH_WRITE_ACK    (8u | (1u << 8) | (1u << 16))
++#define RH_DB_MAGIC     0x0c0330dbu
++#define RH_DB_HEADER    144u
++#define RH_DB_ENTRY     24u
++#define RH_VRM          4u
++#define RH_TIMEOUT_US   100000u
++
++static vm_offset_t rh_rsc, rh_tcs, rh_db;
++static unsigned rh_ncpt;
++static unsigned rh_lock;
++static bool rh_poisoned;
++
++static uint32_t
++rh_read(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++rh_write(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static bool
++rh_sync(uint32_t off, uint32_t value)
++{
++	rh_write(rh_tcs, off, value);
++	for (unsigned i = 0; i < 1000; ++i) {
++		if (rh_read(rh_tcs, off) == value) {
++			return true;
++		}
++		delay(1);
++	}
++	printf("RTWO RPMH: readback timeout off=%#x want=%#x got=%#x\n", off, value, rh_read(rh_tcs, off));
++	return false;
++}
++
++static uint16_t
++rh_db16(uint32_t off)
++{
++	uint32_t v = rh_read(rh_db, off & ~3u);
++	return (uint16_t)(v >> (8u * (off & 3u)));
++}
++
++static bool
++rh_range(uint32_t off, uint32_t size)
++{
++	return off <= RH_DB_SIZE && size <= RH_DB_SIZE - off;
++}
++
++static int
++rh_map(void)
++{
++	if (!rh_rsc) {
++		rh_rsc = ml_io_map(RH_RSC_PA, 0x100);
++	}
++	if (!rh_tcs) {
++		rh_tcs = ml_io_map(RH_TCS_PA, RH_TCS_SIZE);
++	}
++	if (!rh_db) {
++		rh_db = ml_io_map(RH_DB_PA, RH_DB_SIZE);
++	}
++	if (!rh_rsc || !rh_tcs || !rh_db) {
++		printf("RTWO RPMH: mapping failed\n");
++		return ENOMEM;
++	}
++	uint32_t id = rh_read(rh_rsc, 0), solver = rh_read(rh_rsc, 4), config = rh_read(rh_rsc, 0x0c);
++	unsigned major = (id >> 16) & 0xffu, count = (config >> (6u * RH_DRV)) & 0x3fu;
++	rh_ncpt = (config >> 27) & 0x1fu;
++	printf("RTWO RPMH: drv%u id=%#x solver=%#x config=%#x TCS=%u ncpt=%u\n", RH_DRV, id, solver, config, count, rh_ncpt);
++	if (major != 3 || config == 0xffffffffu || count < RH_ACTIVE_N ||
++	    count > RH_TCS_SIZE / RH_TCS_STRIDE || rh_ncpt < 3 || rh_ncpt > 16) {
++		printf("RTWO RPMH: unexpected RSC revision/geometry\n");
++		return ENODEV;
++	}
++	uint32_t magic = rh_read(rh_db, 4);
++	printf("RTWO RPMH: cmd-db version=%#x magic=%#x flags=%#x\n", rh_read(rh_db, 0), magic, rh_read(rh_db, 140));
++	if (magic != RH_DB_MAGIC) {
++		return EINVAL;
++	}
++	return 0;
++}
++
++static int
++rh_lookup(const char *res, uint32_t *address)
++{
++	uint32_t key[2] = {0, 0};
++	for (unsigned i = 0; i < 8 && res[i]; ++i) {
++		key[i / 4] |= (uint32_t)(uint8_t)res[i] << (8u * (i % 4));
++	}
++	unsigned matches = 0;
++	for (unsigned i = 0; i < 8; ++i) {
++		uint32_t h = 8u + 16u * i;
++		unsigned slave = rh_db16(h);
++		if (!slave) {
++			break;
++		}
++		uint32_t entries = RH_DB_HEADER + rh_db16(h + 2);
++		unsigned count = rh_db16(h + 6);
++		if ((entries & 3u) || !rh_range(entries, count * RH_DB_ENTRY)) {
++			printf("RTWO RPMH: malformed cmd-db slave header %u\n", i);
++			return EINVAL;
++		}
++		for (unsigned j = 0; j < count; ++j) {
++			uint32_t e = entries + RH_DB_ENTRY * j;
++			if (rh_read(rh_db, e) != key[0] || rh_read(rh_db, e + 4) != key[1]) {
++				continue;
++			}
++			uint32_t addr = rh_read(rh_db, e + 16);
++			if (slave != RH_VRM || (addr >> 16) != RH_VRM || (addr & 15u)) {
++				printf("RTWO RPMH: %s is not a VRM entry (slave %u addr %#x)\n", res, slave, addr);
++				return EINVAL;
++			}
++			*address = addr;
++			++matches;
++		}
++	}
++	printf("RTWO RPMH: %s addr=%#x (%u matches)\n", res, *address, matches);
++	return matches == 1 ? 0 : ENODEV;
++}
++
++static bool
++rh_idle(unsigned t)
++{
++	uint32_t b = t * RH_TCS_STRIDE, idle = rh_read(rh_tcs, b + RH_STATUS);
++	return idle != 0 && idle != 0xffffffffu && !(rh_read(rh_tcs, b + RH_CONTROL) & RH_TRIGGER);
++}
++
++static int
++rh_send(uint32_t address, unsigned mv)
++{
++	int chosen = -1;
++	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
++		uint32_t b = t * RH_TCS_STRIDE, enabled = rh_read(rh_tcs, b + RH_ENABLE);
++		printf("RTWO RPMH: ACTIVE TCS%u idle=%#x control=%#x enable=%#x wait=%#x\n",
++		    t, rh_read(rh_tcs, b + RH_STATUS), rh_read(rh_tcs, b + RH_CONTROL), enabled, rh_read(rh_tcs, b + RH_WAIT));
++		if (enabled & ~((1u << rh_ncpt) - 1u)) {
++			return EIO;
++		}
++		if (chosen < 0 && rh_idle(t)) {
++			chosen = (int)t;
++		}
++	}
++	if (chosen < 0) {
++		printf("RTWO RPMH: no idle ACTIVE TCS\n");
++		return EBUSY;
++	}
++	unsigned t = (unsigned)chosen;
++	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t, irq_en = rh_read(rh_tcs, RH_IRQ_EN);
++	if (irq_en == 0xffffffffu || !rh_sync(RH_IRQ_EN, irq_en & ~bit)) {
++		rh_poisoned = true;
++		return EIO;
++	}
++	rh_poisoned = true;     /* until completion is proven */
++	/*
++	 * Nothing else drives this DRV under iOS, but UEFI may have left a
++	 * finished request on an idle TCS: tidy it the way Linux tcs_tx_done
++	 * does (control off, commands disabled, completion acknowledged).
++	 */
++	if (!rh_sync(b + RH_CONTROL, rh_read(rh_tcs, b + RH_CONTROL) & ~RH_TRIGGER) ||
++	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
++		return EIO;
++	}
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit);
++	const uint32_t offsets[3] = {0, 8, 4}, values[3] = {mv, 7, 1};
++	for (unsigned c = 0; c < 3; ++c) {
++		uint32_t cmd = b + c * RH_CMD_STRIDE;
++		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) || !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
++		    !rh_sync(cmd + RH_DATA, values[c])) {
++			return EIO;
++		}
++	}
++	if (!rh_sync(b + RH_WAIT, 7) || !rh_sync(b + RH_ENABLE, 7) ||
++	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
++		return EIO;
++	}
++	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
++	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
++	bool done = false, progress = false;
++	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
++		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
++		idle = rh_read(rh_tcs, b + RH_STATUS);
++		bool complete = true;
++		for (unsigned c = 0; c < 3; ++c) {
++			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
++			complete &= status[c] != 0xffffffffu && (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
++		}
++		progress |= idle == 0 || !complete;
++		if (idle && idle != 0xffffffffu && irq != 0xffffffffu && ((irq & bit) || progress) && complete) {
++			done = true;
++			break;
++		}
++		delay(1);
++	}
++	printf("RTWO RPMH: TCS%u done=%d irq=%#x idle=%#x cmd-status=%#x/%#x/%#x\n",
++	    t, done, irq, idle, status[0], status[1], status[2]);
++	if (!done) {
++		return ETIMEDOUT;
++	}
++	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
++	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
++		return EIO;
++	}
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit);
++	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) ||
++	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
++		return EIO;
++	}
++	rh_poisoned = false;
++	return 0;
++}
++
++int
++rtwo_rpmh_vreg_enable(const char *res, unsigned mv)
++{
++	/* Only the two touch supplies, at their devicetree voltages. */
++	bool ok = res && ((!strcmp(res, "ldob10") && mv == 1800) ||
++	    (!strcmp(res, "ldob9") && mv >= 2960 && mv <= 3008));
++	if (!ok) {
++		printf("RTWO RPMH: refusing %s %u mV\n", res ? res : "?", mv);
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	uint32_t address = 0;
++	if (!rh_poisoned) {
++		error = rh_map();
++		error = error ? error : rh_lookup(res, &address);
++		error = error ? error : rh_send(address, mv);
++	}
++	printf("RTWO RPMH: %s %u mV -> %d\n", res, mv, error);
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/rtwo_touch.c b/bsd/dev/rtwo_touch.c
+index 29bfba1..7d5aff8 100755
+--- a/bsd/dev/rtwo_touch.c
++++ b/bsd/dev/rtwo_touch.c
+@@ -18,8 +18,10 @@
+  * finger (id in bits 7:4, x, y little endian, 16 units per pixel here),
+  * cleared by writing 0. The SPI engine is UniXNU's GeniSpi (rtwo_genispi.c).
+  *
+- * The supplies are not switched here (no RPMh yet): this driver reports
+- * whether the controller answers, and polls it every 8 ms when it does.
++ * 0097: the supplies are voted on through RPMh (rtwo_rpmh.c) while reset
++ * is held low, in the goodix_berlin power-on order: iovdd ldob10, 3 ms,
++ * avdd ldob9, 15 ms, then reset released. The 0096 boot read all zeros
++ * back from the controller: it had no power.
+  * Boot-arg rtwotouch=0 disables it.
+  */
+ #include <sys/param.h>
+@@ -38,6 +40,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ extern int rtwo_spmi_read8(uint32_t ppid, uint8_t addr, uint8_t *out);  /* rtwo_keys.c */
+ extern int rtwo_usb_configured(void);                                   /* rtwo_usb.c */
++extern int rtwo_rpmh_vreg_enable(const char *res, unsigned mv);         /* rtwo_rpmh.c */
+ 
+ #define GCC_PA          0x00100000
+ #define GCC_SIZE        0x00200000
+@@ -236,6 +239,11 @@ touch_thread(__unused void *arg, __unused wait_result_t wr)
+ 	pin(PIN_IRQ, 0, 8, 3, -1);
+ 	pin(PIN_RESET, 0, 8, 0, 0);
+ 	sleep_ms(10);
++	int pe = rtwo_rpmh_vreg_enable("ldob10", 1800);
++	sleep_ms(3);
++	pe = pe ? pe : rtwo_rpmh_vreg_enable("ldob9", 3008);
++	sleep_ms(15);
++	printf("RTWO TOUCH: supplies (%d)\n", pe);
+ 	pin(PIN_RESET, 0, 8, 0, 1);
+ 	sleep_ms(200);
+ 
