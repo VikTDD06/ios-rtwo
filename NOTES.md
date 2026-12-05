@@ -1,5 +1,104 @@
 # iOS 16 on rtwo (Motorola Edge 40 Pro, SM8550) - working notes
 
+## >>> PAUSED 2026-12-01 00:30 - read this first <<<
+
+**Plan in progress** (user chose speed + internet over USB; no data
+persistence wanted; the plan file stays on the Windows PC). Order: 1.1 sweetfb_hz=30 ->
+1.2A read CPU freq/temps -> 1.2B raise freq with thermal guard -> 1.3 more
+DISABLED jobs + quiet boot-arg profile -> 2.0 reliable USB -> 2.1-2.3 CDC-NCM
+network (Windows inbox UsbNcm) + ICS + configd IOKit stand-in.
+
+**Last boot (oem boot 00:05:43):** kernel CI 46518283585 = up to **0100**
+(`bsd/dev/rtwo_cpufreq.c`, read only: EPSS 0x17d91000/2000/3000 LUT +0x100,
+state +0x20, perf +0x320; TSENS0 TM 0xc222000 s5-15 big cores, TSENS1 TM
+0xc223000 s1-3 little; prints `RTWO FREQ:` table at boot and every 60 s),
+image rebuilt 23:2x (DISABLED = CommCenter, healthd, assetsd, fairplayd.H2,
+voicemail.vmd; bluetoothd back), boot-args + `sweetfb_hz=30`, cpus=8. User:
+"8/8" on the verbose screen, lock screen reached (time not reported).
+**User observation: menus and UI feel a bit faster than before** (first boot
+with sweetfb_hz=30 and without the crash/respawn loops; which of the two
+helped more is not separated).
+**Log NOT pulled yet:** Windows showed Code 43 "Device Descriptor Request
+Failed" during boot and at 00:22-00:27 the phone was not on USB at all; my
+wait loops were stopped. Next: replug the cable with iOS up, `tools/rtwo-log.sh`,
+grep `RTWO FREQ|failed lookup|exited due to`.
+
+**USB during boot (open, plan 2.0):** cpus=8 boots answer USB only after
+~15 min; 0099 (thread bound to CPU 0, "RTWO USB: polling on cpu") did not
+help. New guess, unverified: during boot the verbose framebuffer console
+draws every console line (user sees verbose text) while 8 CPUs feed it
+launchd spam, so console output under the console lock starves the polled
+USB thread. Test: boot-args without `-v` / `-enable_kprintf_spam` (quiet
+profile) and compare.
+
+**Boot timing fact:** launchd's clock counts from SoC reset (ABL, shim and
+the ~8 min transfer included): first launchd line at 00:10:56 ~= oem boot +
+10 s. No gap > 15 s after it, so the ~16 min to the lock screen are busy
+work (CPU speed, daemon churn), not timeouts.
+
+**Committed 2026-12-05:** NOTES.md, tools/sweet-root-tweaks.py (DISABLED set,
+moves plists to /System/Library/LaunchDaemons-disabled and back). Pushed to
+fork rtwo: 0097-0100. PC scripts (gitignored): dumps/pc-scripts/
+(ci-to-phone-ios.sh RUN TAG, mkpay-ios.sh now cpus=8 + sweetfb_hz=30).
+
+**Moving to a Linux PC (Bazzite), 2026-12-05, user's decision:** WSL is to be
+removed only after one full iOS boot from Bazzite. Carry by hand (not in git):
+dumps/ (logs, PC scripts, device serial), WSL `~/ipsw-20H392/ios-rtwo-root.img`
+(the built 7.4 GiB root) and the IPSW. Not needed: WSL `hfsplus.ko` (WSL
+kernel only), `~/rtwo-NN*` (patch work trees). To do there: check `modinfo
+hfsplus`, get hfsplus-tools, Linux fastboot, gh; drop the Windows paths in
+dumps/pc-scripts, tools/rtwo-send.sh and tools/rtwo-log.sh (`fastboot.exe`,
+`gh.exe`, `wsl.exe`, `/mnt/c`, `//wsl.localhost`). Plan 2.1 changes: Linux
+has CDC-ECM (cdc_ether) built in, so sweet's ECM (0075/0076) may do instead
+of NCM, and NetworkManager "Shared to other computers" replaces Windows ICS.
+
+## >>> STATUS 2026-11-30 21:55: TOUCH WORKS IN iOS, cpus=8 boots <<<
+
+Kernel CI 46492454987 (0097 + 0098, runner macos-15-intel), boot-args as
+below but `cpus=8`, sent 21:29-21:36: Apple logo ~16 min, then the lock
+screen; the user unlocked it by swiping and uses iOS with the touchscreen.
+- **0096** (photo 20:19 fix): GIC accessors as single plain ldr/str in asm.
+- **0097** touch power: `bsd/dev/rtwo_rpmh.c` = sweet's RPMh driver for
+  SM8550 (RSC v3 offsets: TCS stride 0x2a0, cmd stride 24, WAIT 0x20 CONTROL
+  0x24 STATUS 0x28 ENABLE 0x2c MSGID 0x34 ADDR 0x38 DATA 0x3c CMD_STATUS
+  0x40; apps DRV2 0x17a20000, TCS +0xd00, ACTIVE TCS 0-2; cmd-db mapped at
+  0x81c60000/0x20000, outside XNU's upper-bank RAM). Only ldob10 1800 mV and
+  ldob9 2960-3008 mV are allowed. rtwo_touch.c: reset low, ldob10, 3 ms,
+  ldob9 3008, 15 ms, reset high (goodix_berlin order). The 0096 boot read
+  all zeros from the GT9916P (log dumps/rtwo-log-touch3.txt): unpowered.
+- **0098** SMP: SM8550 redistributors are 0x40000 apart (live DT
+  `redistributor-stride = <0 0x40000>`); XNU used GICR_PE_SIZE 0x20000, so
+  core 1 read 0x171a0000 (core 0's VLPI frame) and Gunyah raised "Undefined
+  kernel instruction" at pe_init_fiq+0x158, `ldr x8,[x8]` (photo 21:04,
+  cores 2-7 PC=0). Stride is now GICR region / 8 (sweet/QEMU unchanged).
+- **Log 22:00 (dumps/rtwo-log-0098-2200.txt):** `SWEET CPU: 8/8 CPUs
+  initialized, SGI1 verified`; RPMh ldob10 addr 0x40a00 and ldob9 0x41700,
+  TCS0 done, cmd-status 0x10101 x3; GT9916P confirm `aa`x8, fw BERLIN
+  9916P, touch data 0x10308, finger events. Settings shows iPhone X, 8 GB,
+  600-700 MB free (the RAM root).
+- USB log with cpus=8: from 21:47 to ~22:00 the device enumerated but every
+  bulk write timed out (AdbWriteEndpointSync 121), re-enumerating every
+  ~45 s; at 22:00 it answered. **0099** binds the polled USB thread to CPU 0
+  (thread_bind(cpu_to_processor(0)), logs "RTWO USB: polling on cpu N").
+  Guess, not verified: migration or late wakeups on secondary cores.
+- Crash loops in that log: CommCenter ~100 SIGABRT/SIGSEGV, healthd 47,
+  assetsd 26 SIGABRT, bluetoothd and fairplayd.H2 ~130 exit(0) respawns.
+  CommCenter still ran although sweet-root-tweaks removed its cache job:
+  launchd bootstraps `/System/Library/LaunchDaemons/com.apple.CommCenter-
+  noncellular.plist` (same Label). `tools/sweet-root-tweaks.py` now has a
+  DISABLED label set (those five) removed from the cache and their plists
+  moved to `/System/Library/LaunchDaemons-disabled`; image rebuilt 22:2x
+  with `sudo bash tools/rtwo-mkroot.sh finish` (999 MB free, fsck OK).
+  Health, Photos and Bluetooth do not work anyway.
+- **Boot 22:45 (kernel 0099 CI 46503090626 + that image):** USB log still
+  timed out from 22:48 to ~23:00 (0099 did not help; pinning is not the
+  cause), answered at 23:07. No SIGABRT/SIGSEGV, no fast respawns, but the
+  4 MiB ring held 11 s: mediaserverd retried `com.apple.BTAudioHALPlugin.xpc`
+  (bluetoothd's) and vmd `com.apple.commcenter.coretelephony.xpc` ~800/s
+  each (dumps/rtwo-log-0099-2308.txt). DISABLED revised: bluetoothd back
+  (the script moves files from LaunchDaemons-disabled back and re-adds the
+  cache job when a label leaves the set), com.apple.voicemail.vmd added.
+
 ## >>> PAUSED 2026-11-30 17:15 - read this first <<<
 
 **Works on the phone:** iOS 16.7.16 from a 7.4 GiB RAM root to a clean lock

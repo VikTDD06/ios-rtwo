@@ -11,7 +11,8 @@ screen (image versions v8-v14 in NOTES.md):
 
   launchd.plist   _PanicOnCrash -> _PanicOnCrasX (a crashing daemon must not
                   panic the system); CommCenter jobs removed (no baseband: it
-                  crash-loops and Setup blocks on its CoreTelephony XPC)
+                  crash-loops and Setup blocks on its CoreTelephony XPC), and
+                  the other DISABLED jobs, from the cache and the directory
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -31,6 +32,14 @@ import glob, os, plistlib, shutil, sys
 
 BUILD, VERSION = '20H392', '16.7.16'
 MOBILE = 501
+# Jobs that only crash or exit and respawn without their hardware/stores. rtwo
+# boot log 2026-11-30 (cpus=8): CommCenter ~100 crashes (no baseband), healthd
+# 47 and assetsd 26 SIGABRTs, fairplayd.H2 ~130 exit(0) respawns (KeepAlive).
+# Not bluetoothd (~130 on-demand respawns): without its job mediaserverd
+# retries the lookup of com.apple.BTAudioHALPlugin.xpc ~800 times a second.
+# vmd (visual voicemail) does the same for CommCenter's CoreTelephony service.
+DISABLED = {'com.apple.CommCenter', 'com.apple.healthd', 'com.apple.assetsd',
+            'com.apple.fairplayd.H2', 'com.apple.voicemail.vmd'}
 
 
 def load(path):
@@ -59,16 +68,33 @@ def launchd(root):
     st = os.stat(path)
     plist = load(path)
     jobs = plist['LaunchDaemons']
+    src = os.path.join(root, 'System/Library/LaunchDaemons')
+    off = os.path.join(root, 'System/Library/LaunchDaemons-disabled')
+    # Jobs dropped from DISABLED come back (the cache entry equals the file).
+    for name in sorted(os.listdir(off)) if os.path.isdir(off) else []:
+        job = load(os.path.join(off, name))
+        if job.get('Label') not in DISABLED:
+            shutil.move(os.path.join(off, name), os.path.join(src, name))
+            jobs['/System/Library/LaunchDaemons/' + name] = job
+            print('re-enabled', name)
     renamed = 0
     for job in jobs.values():
         if '_PanicOnCrash' in job:
             job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
             renamed += 1
-    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
+    removed = [k for k, j in jobs.items() if j.get('Label') in DISABLED]
     for k in removed:
         del jobs[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} jobs removed')
+    # launchd also bootstraps plists from the directory: the rtwo 2026-11-30 log
+    # shows user/501/com.apple.CommCenter running with no cache job (from
+    # com.apple.CommCenter-noncellular.plist). Move those files out of reach.
+    for name in sorted(os.listdir(src)):
+        if name.endswith('.plist') and load(os.path.join(src, name)).get('Label') in DISABLED:
+            os.makedirs(off, exist_ok=True)
+            shutil.move(os.path.join(src, name), os.path.join(off, name))
+            print('disabled', name)
 
 
 def containers(root):
